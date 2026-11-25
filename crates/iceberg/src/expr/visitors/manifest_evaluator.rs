@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::borrow::Cow;
+
 use fnv::FnvHashSet;
 use serde_bytes::ByteBuf;
 
 use crate::expr::visitors::bound_predicate_visitor::{BoundPredicateVisitor, visit};
+use crate::expr::visitors::inclusive_metrics_evaluator::signed_zero;
 use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{Datum, FieldSummary, ManifestFile, PrimitiveLiteral, Type};
 use crate::{Error, ErrorKind, Result};
@@ -187,7 +190,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
 
         match &field.lower_bound {
             Some(bound_bytes) => {
-                let bound = ManifestFilterVisitor::bytes_to_datum(
+                let bound = ManifestFilterVisitor::lower_bound_datum(
                     bound_bytes,
                     *reference.field().field_type.clone(),
                 );
@@ -210,7 +213,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         let field = self.field_summary_for_reference(reference);
         match &field.lower_bound {
             Some(bound_bytes) => {
-                let bound = ManifestFilterVisitor::bytes_to_datum(
+                let bound = ManifestFilterVisitor::lower_bound_datum(
                     bound_bytes,
                     *reference.field().field_type.clone(),
                 );
@@ -233,7 +236,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         let field = self.field_summary_for_reference(reference);
         match &field.upper_bound {
             Some(bound_bytes) => {
-                let bound = ManifestFilterVisitor::bytes_to_datum(
+                let bound = ManifestFilterVisitor::upper_bound_datum(
                     bound_bytes,
                     *reference.field().field_type.clone(),
                 );
@@ -256,7 +259,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         let field = self.field_summary_for_reference(reference);
         match &field.upper_bound {
             Some(bound_bytes) => {
-                let bound = ManifestFilterVisitor::bytes_to_datum(
+                let bound = ManifestFilterVisitor::upper_bound_datum(
                     bound_bytes,
                     *reference.field().field_type.clone(),
                 );
@@ -283,7 +286,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         }
 
         if let Some(lower_bound_bytes) = &field.lower_bound {
-            let lower_bound = ManifestFilterVisitor::bytes_to_datum(
+            let lower_bound = ManifestFilterVisitor::lower_bound_datum(
                 lower_bound_bytes,
                 *reference.field().field_type.clone(),
             );
@@ -293,7 +296,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         }
 
         if let Some(upper_bound_bytes) = &field.upper_bound {
-            let upper_bound = ManifestFilterVisitor::bytes_to_datum(
+            let upper_bound = ManifestFilterVisitor::upper_bound_datum(
                 upper_bound_bytes,
                 *reference.field().field_type.clone(),
             );
@@ -410,7 +413,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         }
 
         if let Some(lower_bound) = &field.lower_bound {
-            let lower_bound = ManifestFilterVisitor::bytes_to_datum(
+            let lower_bound = ManifestFilterVisitor::lower_bound_datum(
                 lower_bound,
                 *reference.field().clone().field_type,
             );
@@ -420,7 +423,7 @@ impl BoundPredicateVisitor for ManifestFilterVisitor<'_> {
         }
 
         if let Some(upper_bound) = &field.upper_bound {
-            let upper_bound = ManifestFilterVisitor::bytes_to_datum(
+            let upper_bound = ManifestFilterVisitor::upper_bound_datum(
                 upper_bound,
                 *reference.field().clone().field_type,
             );
@@ -477,6 +480,16 @@ impl ManifestFilterVisitor<'_> {
     fn bytes_to_datum(bytes: &ByteBuf, t: Type) -> Datum {
         let p = t.as_primitive_type().unwrap();
         Datum::try_from_bytes(bytes, p.clone()).unwrap()
+    }
+
+    /// A summary lower bound, with a zero read as -0.0.
+    fn lower_bound_datum(bytes: &ByteBuf, t: Type) -> Datum {
+        signed_zero(Cow::Owned(Self::bytes_to_datum(bytes, t)), true).into_owned()
+    }
+
+    /// A summary upper bound, with a zero read as 0.0.
+    fn upper_bound_datum(bytes: &ByteBuf, t: Type) -> Datum {
+        signed_zero(Cow::Owned(Self::bytes_to_datum(bytes, t)), false).into_owned()
     }
 }
 

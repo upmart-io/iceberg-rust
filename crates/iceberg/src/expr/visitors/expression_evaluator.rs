@@ -22,6 +22,29 @@ use crate::expr::{BoundPredicate, BoundReference};
 use crate::spec::{DataFile, Datum, PrimitiveLiteral, Struct};
 use crate::{Error, ErrorKind, Result};
 
+/// A float or double value as `f64`; `None` for any other type.
+fn as_float(datum: &Datum) -> Option<f64> {
+    match datum.literal() {
+        PrimitiveLiteral::Float(v) => Some(f64::from(v.0)),
+        PrimitiveLiteral::Double(v) => Some(v.0),
+        _ => None,
+    }
+}
+
+/// Whether comparing the partition `value` with `literals` is left to the row filter: a zero
+/// against a zero literal, or a NaN against a NaN literal. `=` and `IN` need no such rule, since
+/// Datum equality already holds both zeros equal and all NaNs equal.
+fn undecided<'a>(value: &Datum, mut literals: impl Iterator<Item = &'a Datum>) -> bool {
+    let Some(value) = as_float(value) else {
+        return false;
+    };
+    // Writers group -0.0 with 0.0 under one partition value, so its sign is not reliable.
+    literals.any(|literal| {
+        as_float(literal)
+            .is_some_and(|l| (value == 0.0 && l == 0.0) || (value.is_nan() && l.is_nan()))
+    })
+}
+
 /// Evaluates a [`DataFile`]'s partition [`Struct`] to check
 /// if the partition tuples match the given [`BoundPredicate`].
 ///
@@ -131,7 +154,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum < literal),
+            Some(datum) => Ok(undecided(&datum, std::iter::once(literal)) || &datum < literal),
             None => Ok(false),
         }
     }
@@ -143,7 +166,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum <= literal),
+            Some(datum) => Ok(undecided(&datum, std::iter::once(literal)) || &datum <= literal),
             None => Ok(false),
         }
     }
@@ -155,7 +178,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum > literal),
+            Some(datum) => Ok(undecided(&datum, std::iter::once(literal)) || &datum > literal),
             None => Ok(false),
         }
     }
@@ -167,7 +190,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum >= literal),
+            Some(datum) => Ok(undecided(&datum, std::iter::once(literal)) || &datum >= literal),
             None => Ok(false),
         }
     }
@@ -191,7 +214,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(&datum != literal),
+            Some(datum) => Ok(undecided(&datum, std::iter::once(literal)) || &datum != literal),
             None => Ok(true),
         }
     }
@@ -240,7 +263,7 @@ impl BoundPredicateVisitor for ExpressionEvaluatorVisitor<'_> {
         _predicate: &BoundPredicate,
     ) -> Result<bool> {
         match reference.accessor().get(self.partition)? {
-            Some(datum) => Ok(!literals.contains(&datum)),
+            Some(datum) => Ok(undecided(&datum, literals.iter()) || !literals.contains(&datum)),
             None => Ok(true),
         }
     }
@@ -383,6 +406,69 @@ mod tests {
             content_offset: None,
             content_size_in_bytes: None,
         }
+    }
+
+    #[test]
+    fn test_zero_and_nan_partitions_are_left_to_the_row_filter() -> Result<()> {
+        let (partition_spec, schema) = create_partition_spec(PrimitiveType::Double)?;
+        let a = || Reference::new("a");
+        let d = Datum::double;
+        let eval = |value: f64, predicate: Predicate| -> Result<bool> {
+            let mut file = create_data_file_float();
+            file.partition = Struct::from_iter([Some(Literal::double(value))]);
+            let bound = predicate.bind(schema.clone(), true)?;
+            create_expression_evaluator(partition_spec.clone(), &schema, &bound, true)?.eval(&file)
+        };
+
+        for (value, literal) in [(-0.0, 0.0), (0.0, -0.0), (-0.0, -0.0), (0.0, 0.0)] {
+            for predicate in [
+                a().equal_to(d(literal)),
+                a().is_in([d(literal), d(7.0)]),
+                a().not_equal_to(d(literal)),
+                a().is_not_in([d(literal), d(7.0)]),
+                a().less_than(d(literal)),
+                a().less_than_or_equal_to(d(literal)),
+                a().greater_than(d(literal)),
+                a().greater_than_or_equal_to(d(literal)),
+            ] {
+                let message = format!("{value} {predicate}");
+                assert!(eval(value, predicate)?, "{message}");
+            }
+        }
+        // Total order puts a negative NaN below and an all-ones NaN above the canonical one.
+        for value in [
+            f64::NAN,
+            f64::from_bits(0xfff8_0000_0000_0000),
+            f64::from_bits(0x7fff_ffff_ffff_ffff),
+        ] {
+            for predicate in [
+                a().equal_to(d(f64::NAN)),
+                a().is_in([d(f64::NAN), d(7.0)]),
+                a().not_equal_to(d(f64::NAN)),
+                a().is_not_in([d(f64::NAN), d(7.0)]),
+                a().less_than(d(f64::NAN)),
+                a().less_than_or_equal_to(d(f64::NAN)),
+                a().greater_than(d(f64::NAN)),
+                a().greater_than_or_equal_to(d(f64::NAN)),
+            ] {
+                let message = format!("{:x} {predicate}", value.to_bits());
+                assert!(eval(value, predicate)?, "{message}");
+            }
+        }
+        // Any other comparison is still decided here.
+        assert!(!eval(f64::NAN, a().equal_to(d(1.0)))?);
+        assert!(!eval(f64::NAN, a().is_in([d(1.0), d(7.0)]))?);
+        assert!(!eval(-0.0, a().equal_to(d(7.0)))?);
+        assert!(!eval(-0.0, a().is_in([d(7.0), d(8.0)]))?);
+        assert!(eval(-0.0, a().is_not_in([d(7.0), d(8.0)]))?);
+        assert!(!eval(-0.0, a().greater_than(d(7.0)))?);
+        assert!(!eval(-0.0, a().less_than(d(-1.0)))?);
+        assert!(!eval(2.5, a().equal_to(d(0.0)))?);
+        assert!(!eval(2.5, a().is_in([d(0.0), d(7.0)]))?);
+        assert!(!eval(2.5, a().not_equal_to(d(2.5)))?);
+        assert!(!eval(2.5, a().is_not_in([d(2.5), d(7.0)]))?);
+        assert!(!eval(2.5, a().less_than(d(0.0)))?);
+        Ok(())
     }
 
     #[test]

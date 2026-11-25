@@ -40,6 +40,16 @@ fn promoted<'a>(bound: &'a Datum, reference: &BoundReference) -> Option<Cow<'a, 
     )
 }
 
+/// A zero bound as the zero of the given sign, since writers may record either zero as a bound.
+pub(crate) fn signed_zero(bound: Cow<'_, Datum>, negative: bool) -> Cow<'_, Datum> {
+    let zero = if negative { -0.0 } else { 0.0 };
+    match bound.literal() {
+        PrimitiveLiteral::Float(v) if v.0 == 0.0 => Cow::Owned(Datum::float(zero as f32)),
+        PrimitiveLiteral::Double(v) if v.0 == 0.0 => Cow::Owned(Datum::double(zero)),
+        _ => bound,
+    }
+}
+
 pub(crate) struct InclusiveMetricsEvaluator<'a> {
     data_file: &'a DataFile,
 }
@@ -79,17 +89,13 @@ impl<'a> InclusiveMetricsEvaluator<'a> {
     }
 
     fn lower_bound(&self, reference: &BoundReference) -> Option<Cow<'_, Datum>> {
-        promoted(
-            self.data_file.lower_bounds.get(&reference.field().id)?,
-            reference,
-        )
+        let bound = self.data_file.lower_bounds.get(&reference.field().id)?;
+        Some(signed_zero(promoted(bound, reference)?, true))
     }
 
     fn upper_bound(&self, reference: &BoundReference) -> Option<Cow<'_, Datum>> {
-        promoted(
-            self.data_file.upper_bounds.get(&reference.field().id)?,
-            reference,
-        )
+        let bound = self.data_file.upper_bounds.get(&reference.field().id)?;
+        Some(signed_zero(promoted(bound, reference)?, false))
     }
 
     fn contains_nans_only(&self, field_id: i32) -> bool {
@@ -572,6 +578,53 @@ mod test {
             let bound = predicate.bind(schema.clone(), true).unwrap();
             let result = InclusiveMetricsEvaluator::eval(&bound, &file, true).unwrap();
             assert_eq!(result, expected, "{bound}");
+        }
+    }
+
+    #[test]
+    fn test_zero_bounds_cover_both_signs() {
+        let schema = Arc::new(
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::optional(1, "y", Type::Primitive(PrimitiveType::Double)).into(),
+                ])
+                .build()
+                .unwrap(),
+        );
+        let y = || Reference::new("y");
+        let file = |lower: f64, upper: f64| {
+            let mut file = get_test_file_1();
+            file.lower_bounds = HashMap::from([(1, Datum::double(lower))]);
+            file.upper_bounds = HashMap::from([(1, Datum::double(upper))]);
+            file
+        };
+
+        // Parquet writers may record either zero as a bound of a column that holds the other.
+        for (file, predicate) in [
+            (file(0.0, 0.0), y().equal_to(Datum::double(-0.0))),
+            (
+                file(0.0, 1.0),
+                y().less_than_or_equal_to(Datum::double(-0.0)),
+            ),
+            (
+                file(0.0, 0.0),
+                y().is_in([Datum::double(-0.0), Datum::double(9.0)]),
+            ),
+            (file(-0.0, -0.0), y().equal_to(Datum::double(0.0))),
+            (
+                file(-1.0, -0.0),
+                y().greater_than_or_equal_to(Datum::double(0.0)),
+            ),
+            (
+                file(-0.0, -0.0),
+                y().is_in([Datum::double(0.0), Datum::double(9.0)]),
+            ),
+        ] {
+            let bound = predicate.bind(schema.clone(), true).unwrap();
+            assert!(
+                InclusiveMetricsEvaluator::eval(&bound, &file, true).unwrap(),
+                "{bound}"
+            );
         }
     }
 

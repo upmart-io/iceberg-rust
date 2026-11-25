@@ -48,6 +48,7 @@ use crate::writer::file_writer::location_generator::{
 };
 use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use crate::writer::partitioning::PartitioningWriter;
+use crate::writer::partitioning::clustered_writer::ClusteredWriter;
 use crate::writer::partitioning::fanout_writer::FanoutWriter;
 use crate::writer::{IcebergWriter, IcebergWriterBuilder};
 use crate::{Catalog, ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableUpdate};
@@ -3432,4 +3433,201 @@ async fn test_partition_filter_after_promoting_a_float_source() {
         filtered_rows(&table, p().is_in([Datum::double(1.5), Datum::double(7.0)])).await,
         expected
     );
+}
+
+// ---------------------------------------------------------------------------
+// Partition values that are zero or NaN
+// ---------------------------------------------------------------------------
+
+fn ids(rows: Vec<(i64, String)>) -> Vec<i64> {
+    rows.into_iter().map(|(id, _)| id).collect()
+}
+
+/// Rows `(1, column[0])`, `(2, column[1])`, ... in a table partitioned by identity of `p`, of the
+/// column's type, split and written as the crate's partitioning writers do.
+async fn zeros_through_the_partitioning_writers(column: ArrayRef, clustered: bool) -> Table {
+    let narrow = match column.data_type() {
+        arrow_schema::DataType::Float32 => PrimitiveType::Float,
+        _ => PrimitiveType::Double,
+    };
+    let (catalog, table) = table_partitioned_by(narrow).await;
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let ids: Vec<i64> = (1..=column.len() as i64).collect();
+    let batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(ids)) as ArrayRef,
+        column,
+    ])
+    .unwrap();
+    let spec = table.metadata().default_partition_spec().clone();
+    let splitter =
+        RecordBatchPartitionSplitter::try_new_with_computed_values(schema.clone(), spec).unwrap();
+    let builder = DataFileWriterBuilder::new(rolling(&table, schema, "data"));
+    let files = if clustered {
+        let mut writer = ClusteredWriter::new(builder);
+        for (key, batch) in splitter.split(&batch).unwrap() {
+            writer.write(key, batch).await.unwrap();
+        }
+        writer.close().await.unwrap()
+    } else {
+        let mut writer = FanoutWriter::new(builder);
+        for (key, batch) in splitter.split(&batch).unwrap() {
+            writer.write(key, batch).await.unwrap();
+        }
+        writer.close().await.unwrap()
+    };
+    append(&catalog, &table, files).await
+}
+
+fn doubles(values: &[f64]) -> ArrayRef {
+    Arc::new(arrow_array::Float64Array::from(values.to_vec()))
+}
+
+/// Asserts the ids each filter returns.
+async fn assert_filtered(table: &Table, cases: Vec<(Predicate, Vec<i64>)>, context: &str) {
+    for (filter, expected) in cases {
+        let message = format!("{context}: {filter}");
+        assert_eq!(
+            ids(filtered_rows(table, filter).await),
+            expected,
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_partition_filters_on_zeros_grouped_by_the_writers() {
+    let p = || Reference::new("p");
+    let d = Datum::double;
+
+    for clustered in [false, true] {
+        let table =
+            zeros_through_the_partitioning_writers(doubles(&[-0.0, 0.0, 2.5]), clustered).await;
+        // The writers put -0.0 and 0.0 in one file whose partition value is -0.0.
+        let partitions: Vec<Struct> = head_manifests(&table)
+            .await
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .map(|e| e.data_file.partition().clone())
+            .collect();
+        assert_eq!(partitions.len(), 2);
+        assert!(
+            partitions
+                .iter()
+                .any(|p| double_bits(p) == (-0.0_f64).to_bits())
+        );
+
+        for (filter, expected) in [
+            (p().equal_to(d(0.0)), vec![2]),
+            (p().equal_to(d(-0.0)), vec![1]),
+            (p().is_in([d(0.0), d(7.0)]), vec![2]),
+            (p().not_equal_to(d(0.0)), vec![1, 3]),
+            (p().not_equal_to(d(-0.0)), vec![2, 3]),
+            (p().is_not_in([d(0.0), d(7.0)]), vec![1, 3]),
+        ] {
+            let message = format!("clustered {clustered}: {filter}");
+            assert_eq!(
+                ids(filtered_rows(&table, filter).await),
+                expected,
+                "{message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_partition_filters_on_a_manifest_of_zeros_alone() {
+    let p = || Reference::new("p");
+    let d = Datum::double;
+
+    // Both zeros under one partition value, whichever comes first, and summary bounds of it.
+    for (values, positive, negative) in [([-0.0, 0.0], 2, 1), ([0.0, -0.0], 1, 2)] {
+        for clustered in [false, true] {
+            let table = zeros_through_the_partitioning_writers(doubles(&values), clustered).await;
+            let cases = vec![
+                (p().equal_to(d(0.0)), vec![positive]),
+                (p().is_in([d(0.0), d(7.0)]), vec![positive]),
+                (p().equal_to(d(-0.0)), vec![negative]),
+                (p().is_in([d(-0.0), d(7.0)]), vec![negative]),
+                (p().less_than(d(0.0)), vec![negative]),
+                (p().greater_than_or_equal_to(d(0.0)), vec![positive]),
+                (p().greater_than(d(-0.0)), vec![positive]),
+                (p().is_in([d(-0.0), d(-7.0)]), vec![negative]),
+            ];
+            assert_filtered(&table, cases, &format!("{values:?} clustered {clustered}")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_range_filters_on_zeros_grouped_by_the_writers() {
+    let p = || Reference::new("p");
+    let d = Datum::double;
+
+    for (values, positive, negative) in [([-0.0, 0.0, 2.5], 2, 1), ([0.0, -0.0, 2.5], 1, 2)] {
+        for clustered in [false, true] {
+            let table = zeros_through_the_partitioning_writers(doubles(&values), clustered).await;
+            let cases = vec![
+                (p().greater_than_or_equal_to(d(0.0)), vec![positive, 3]),
+                (p().greater_than(d(-0.0)), vec![positive, 3]),
+                (p().less_than(d(0.0)), vec![negative]),
+                (p().less_than_or_equal_to(d(-0.0)), vec![negative]),
+            ];
+            assert_filtered(&table, cases, &format!("{values:?} clustered {clustered}")).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_not_equal_on_float_zeros_grouped_by_the_writers() {
+    let p = || Reference::new("p");
+    let column: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![-0.0_f32, 0.0, 2.5]));
+
+    let table = zeros_through_the_partitioning_writers(column, false).await;
+
+    let cases = vec![(p().not_equal_to(Datum::float(0.0_f32)), vec![1, 3])];
+    assert_filtered(&table, cases, "float").await;
+}
+
+#[tokio::test]
+async fn test_filters_on_a_float_file_of_zeros_alone() {
+    let p = || Reference::new("p");
+    let f = |v: f32| Datum::float(v);
+    let column: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![-0.0_f32, 0.0]));
+
+    let table = zeros_through_the_partitioning_writers(column, false).await;
+
+    let cases = vec![
+        (p().equal_to(f(0.0)), vec![2]),
+        (p().greater_than_or_equal_to(f(0.0)), vec![2]),
+        (p().is_in([f(7.0), f(0.0)]), vec![2]),
+    ];
+    assert_filtered(&table, cases, "float").await;
+}
+
+#[tokio::test]
+async fn test_partition_filters_on_a_promoted_negative_zero() {
+    let p = || Reference::new("p");
+    let d = Datum::double;
+
+    // Rows (1, -0.0) and (2, 2.5) written as float, then (3, -0.0) after `p` became a double.
+    let table =
+        rows_across_a_promotion(PrimitiveType::Float, PrimitiveType::Double, -0.0, 2.5).await;
+    for (filter, expected) in [
+        (p().not_equal_to(d(0.0)), vec![1, 2, 3]),
+        (p().is_not_in([d(0.0), d(7.0)]), vec![1, 2, 3]),
+        (p().equal_to(d(0.0)), vec![]),
+        (p().is_in([d(0.0), d(7.0)]), vec![]),
+        (p().equal_to(d(-0.0)), vec![1, 3]),
+        (p().is_in([d(-0.0), d(7.0)]), vec![1, 3]),
+        (p().not_equal_to(d(-0.0)), vec![2]),
+        (p().is_not_in([d(-0.0), d(7.0)]), vec![2]),
+    ] {
+        let message = filter.to_string();
+        assert_eq!(
+            ids(filtered_rows(&table, filter).await),
+            expected,
+            "{message}"
+        );
+    }
 }
