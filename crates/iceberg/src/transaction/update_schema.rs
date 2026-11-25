@@ -337,6 +337,10 @@ impl TransactionAction for UpdateSchemaAction {
         false
     }
 
+    fn refuses_rebase(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
         let base_schema = table.metadata().current_schema();
         let mut last_column_id = table.metadata().last_column_id();

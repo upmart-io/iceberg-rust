@@ -17,7 +17,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::ops::RangeFrom;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::TryStreamExt;
 use futures::stream::FuturesUnordered;
@@ -26,12 +26,14 @@ use uuid::Uuid;
 use crate::error::Result;
 use crate::spec::{
     DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
-    ManifestFile, ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation, Snapshot,
-    SnapshotReference, SnapshotRetention, SnapshotSummaryCollector, Struct, StructType, Summary,
-    TableProperties, update_snapshot_summaries,
+    ManifestFile, ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation,
+    PartitionSpec, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
+    SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties,
+    update_snapshot_summaries,
 };
 use crate::table::Table;
 use crate::transaction::ActionCommit;
+use crate::transaction::row_level::{RowLevelPlan, write_row_level_manifests};
 use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 
 /// A trait that defines how different table operations produce new snapshots.
@@ -57,8 +59,8 @@ use crate::{Error, ErrorKind, TableRequirement, TableUpdate};
 ///    - An `Append` operation typically includes all existing manifests plus new ones
 ///    - An `Overwrite` operation might exclude manifests for partitions being overwritten
 ///
-/// 3. **Delete Entry Processing**: The `delete_entries()` method is intended for future delete
-///    operations to specify which manifest entries should be marked as deleted.
+/// 3. **Delete Entry Processing**: The `delete_entries()` method is not called; overwrite and
+///    row delta pass their removals to the producer with [`SnapshotProducer::with_row_level`].
 pub(crate) trait SnapshotProduceOperation: Send + Sync {
     /// Returns the operation type that will be recorded in the snapshot summary.
     ///
@@ -67,6 +69,8 @@ pub(crate) trait SnapshotProduceOperation: Send + Sync {
     fn operation(&self) -> Operation;
 
     /// Returns manifest entries that should be marked as deleted in the new snapshot.
+    ///
+    /// Not called by the producer; see [`SnapshotProducer::with_row_level`].
     #[allow(unused)]
     fn delete_entries(
         &self,
@@ -113,10 +117,10 @@ pub(crate) struct SnapshotProducer<'a> {
     commit_uuid: Uuid,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
+    row_level: Option<RowLevelPlan>,
     // A counter used to generate unique manifest file names.
     // It starts from 0 and increments for each new manifest file.
-    // Note: This counter is limited to the range of (0..u64::MAX).
-    manifest_counter: RangeFrom<u64>,
+    manifest_counter: AtomicU64,
 }
 
 impl<'a> SnapshotProducer<'a> {
@@ -132,8 +136,15 @@ impl<'a> SnapshotProducer<'a> {
             commit_uuid,
             snapshot_properties,
             added_data_files,
-            manifest_counter: (0..),
+            row_level: None,
+            manifest_counter: AtomicU64::new(0),
         }
+    }
+
+    /// Makes this a row-level snapshot that removes and adds files as `plan` says.
+    pub(crate) fn with_row_level(mut self, plan: RowLevelPlan) -> Self {
+        self.row_level = Some(plan);
+        self
     }
 
     pub(crate) fn validate_added_data_files(&self) -> Result<()> {
@@ -234,22 +245,21 @@ impl<'a> SnapshotProducer<'a> {
         snapshot_id
     }
 
-    fn new_manifest_writer(&mut self, content: ManifestContentType) -> Result<ManifestWriter> {
+    /// A writer for a new manifest of this snapshot under `partition_spec` and `schema`.
+    pub(crate) fn new_manifest_writer(
+        &self,
+        content: ManifestContentType,
+        partition_spec: PartitionSpec,
+        schema: SchemaRef,
+    ) -> Result<ManifestWriter> {
         let new_manifest_path = format!(
             "{}/{}-m{}.{}",
             self.table.metadata().metadata_location()?,
             self.commit_uuid,
-            self.manifest_counter.next().unwrap(),
+            self.manifest_counter.fetch_add(1, Ordering::Relaxed),
             DataFileFormat::Avro
         );
         let output_file = self.table.file_io().new_output(new_manifest_path)?;
-        let partition_spec = self
-            .table
-            .metadata()
-            .default_partition_spec()
-            .as_ref()
-            .clone();
-        let schema = self.table.metadata().current_schema().clone();
 
         let builder = if let Some(em) = self.table.encryption_manager() {
             ManifestWriterBuilder::new_from_encrypted(
@@ -309,6 +319,26 @@ impl<'a> SnapshotProducer<'a> {
     // Write manifest file for added data files and return the ManifestFile for ManifestList.
     async fn write_added_manifest(&mut self) -> Result<ManifestFile> {
         let added_data_files = std::mem::take(&mut self.added_data_files);
+        let spec = self
+            .table
+            .metadata()
+            .default_partition_spec()
+            .as_ref()
+            .clone();
+        let schema = self.table.metadata().current_schema().clone();
+        self.added_files_writer(added_data_files, ManifestContentType::Data, spec, schema)?
+            .write_manifest_file()
+            .await
+    }
+
+    /// A manifest writer holding `added_data_files` as added entries.
+    pub(crate) fn added_files_writer(
+        &self,
+        added_data_files: Vec<DataFile>,
+        content: ManifestContentType,
+        partition_spec: PartitionSpec,
+        schema: SchemaRef,
+    ) -> Result<ManifestWriter> {
         if added_data_files.is_empty() {
             return Err(Error::new(
                 ErrorKind::PreconditionFailed,
@@ -330,11 +360,11 @@ impl<'a> SnapshotProducer<'a> {
                 builder.build()
             }
         });
-        let mut writer = self.new_manifest_writer(ManifestContentType::Data)?;
+        let mut writer = self.new_manifest_writer(content, partition_spec, schema)?;
         for entry in manifest_entries {
             writer.add_entry(entry)?;
         }
-        writer.write_manifest_file().await
+        Ok(writer)
     }
 
     /// Creates new manifests for data files added or removed,
@@ -376,8 +406,8 @@ impl<'a> SnapshotProducer<'a> {
     fn summary<OP: SnapshotProduceOperation>(
         &self,
         snapshot_produce_operation: &OP,
+        mut summary_collector: SnapshotSummaryCollector,
     ) -> Result<Summary> {
-        let mut summary_collector = SnapshotSummaryCollector::default();
         let table_metadata = self.table.metadata_ref();
 
         let partition_summary_limit = if let Some(limit) = table_metadata
@@ -418,11 +448,8 @@ impl<'a> SnapshotProducer<'a> {
             additional_properties,
         };
 
-        update_snapshot_summaries(
-            summary,
-            previous_snapshot.map(|s| s.summary()),
-            snapshot_produce_operation.operation() == Operation::Overwrite,
-        )
+        // Removed files are counted in the collector, so totals follow from the previous snapshot.
+        update_snapshot_summaries(summary, previous_snapshot.map(|s| s.summary()), false)
     }
 
     fn generate_manifest_list_file_path(&self, attempt: i64) -> Result<String> {
@@ -445,6 +472,19 @@ impl<'a> SnapshotProducer<'a> {
         let manifest_list_path = self.generate_manifest_list_file_path(0)?;
         let next_seq_num = self.table.metadata().next_sequence_number();
         let first_row_id = self.table.metadata().next_row_id();
+
+        // Row-level manifests come first: they count removed files, and a refusal opens no list.
+        let mut summary_collector = SnapshotSummaryCollector::default();
+        let row_level_manifests = match self.row_level.take() {
+            Some(plan) => {
+                let base_manifests = snapshot_produce_operation.existing_manifest(&self).await?;
+                Some(
+                    write_row_level_manifests(&self, base_manifests, plan, &mut summary_collector)
+                        .await?,
+                )
+            }
+            None => None,
+        };
 
         let raw_output = self
             .table
@@ -482,13 +522,20 @@ impl<'a> SnapshotProducer<'a> {
         // Calling self.summary() before self.produce_manifests() is important because self.added_data_files
         // will be set to an empty vec after self.produce_manifests() returns, resulting in an empty summary
         // being generated.
-        let summary = self.summary(&snapshot_produce_operation).map_err(|err| {
-            Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.").with_source(err)
-        })?;
+        let summary = self
+            .summary(&snapshot_produce_operation, summary_collector)
+            .map_err(|err| {
+                Error::new(ErrorKind::Unexpected, "Failed to create snapshot summary.")
+                    .with_source(err)
+            })?;
 
-        let new_manifests = self
-            .produce_manifests(&snapshot_produce_operation, &process)
-            .await?;
+        let new_manifests = match row_level_manifests {
+            Some(manifests) => process.process_manifests(&self, manifests),
+            None => {
+                self.produce_manifests(&snapshot_produce_operation, &process)
+                    .await?
+            }
+        };
 
         manifest_list_writer.add_manifests(new_manifests.into_iter())?;
         let writer_next_row_id = manifest_list_writer.next_row_id();

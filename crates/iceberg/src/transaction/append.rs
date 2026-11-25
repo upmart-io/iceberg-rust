@@ -111,6 +111,10 @@ impl TransactionAction for FastAppendAction {
     fn has_fixed_commit_uuid(&self) -> bool {
         self.commit_uuid.is_some()
     }
+
+    fn refuses_rebase(&self) -> bool {
+        false
+    }
 }
 
 struct FastAppendOperation;

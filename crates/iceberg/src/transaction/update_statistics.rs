@@ -74,6 +74,10 @@ impl TransactionAction for UpdateStatisticsAction {
         false
     }
 
+    fn refuses_rebase(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
         let mut updates: Vec<TableUpdate> = vec![];
 

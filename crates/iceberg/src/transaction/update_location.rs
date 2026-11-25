@@ -59,6 +59,10 @@ impl TransactionAction for UpdateLocationAction {
         false
     }
 
+    fn refuses_rebase(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
         let updates: Vec<TableUpdate>;
         if let Some(location) = self.location.clone() {

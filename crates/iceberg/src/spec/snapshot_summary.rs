@@ -532,10 +532,16 @@ fn update_totals(
         return;
     };
 
-    let new_total = previous_total + added - removed;
-    summary
-        .additional_properties
-        .insert(total_property.to_string(), new_total.to_string());
+    // As iceberg-java's `updateTotal`, a total that would leave the valid range is omitted.
+    match previous_total
+        .checked_add(added)
+        .and_then(|total| total.checked_sub(removed))
+    {
+        Some(new_total) => summary
+            .additional_properties
+            .insert(total_property.to_string(), new_total.to_string()),
+        None => summary.additional_properties.remove(total_property),
+    };
 }
 
 #[cfg(test)]
@@ -548,6 +554,25 @@ mod tests {
         DataFileFormat, Datum, Literal, NestedField, PartitionSpec, PrimitiveType, Schema, Struct,
         Transform, Type, UnboundPartitionField,
     };
+
+    #[test]
+    fn test_update_snapshot_summaries_omits_a_total_that_would_be_negative() {
+        let previous = Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([(TOTAL_DATA_FILES.to_string(), "1".to_string())]),
+        };
+        let summary = Summary {
+            operation: Operation::Delete,
+            additional_properties: HashMap::from([(
+                DELETED_DATA_FILES.to_string(),
+                "2".to_string(),
+            )]),
+        };
+
+        let updated = update_snapshot_summaries(summary, Some(&previous), false).unwrap();
+
+        assert!(!updated.additional_properties.contains_key(TOTAL_DATA_FILES));
+    }
 
     #[test]
     fn test_update_snapshot_summaries_append() {

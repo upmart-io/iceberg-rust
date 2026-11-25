@@ -390,9 +390,10 @@ impl ManifestWriter {
     }
 
     fn add_entry_inner(&mut self, entry: ManifestEntry) -> Result<()> {
-        // Check if the entry has sequence number
+        // Check if the entry has a data sequence number; as in Java, the file sequence number of
+        // an entry written before it existed may be null.
         if (entry.status == ManifestStatus::Deleted || entry.status == ManifestStatus::Existing)
-            && (entry.sequence_number.is_none() || entry.file_sequence_number.is_none())
+            && entry.sequence_number.is_none()
         {
             return Err(Error::new(
                 ErrorKind::DataInvalid,

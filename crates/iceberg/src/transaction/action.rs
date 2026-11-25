@@ -50,6 +50,9 @@ pub(crate) trait TransactionAction: AsAny + Sync + Send {
 
     /// Whether the caller fixed the commit uuid that names the files this action writes.
     fn has_fixed_commit_uuid(&self) -> bool;
+
+    /// Whether [`Transaction::commit`] must not re-apply this action to a newer table version.
+    fn refuses_rebase(&self) -> bool;
 }
 
 /// A helper trait for applying a `TransactionAction` to a `Transaction`.
@@ -126,6 +129,10 @@ mod tests {
     #[async_trait]
     impl TransactionAction for TestAction {
         fn has_fixed_commit_uuid(&self) -> bool {
+            false
+        }
+
+        fn refuses_rebase(&self) -> bool {
             false
         }
 

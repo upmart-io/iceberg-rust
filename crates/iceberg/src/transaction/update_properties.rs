@@ -80,6 +80,10 @@ impl TransactionAction for UpdatePropertiesAction {
         false
     }
 
+    fn refuses_rebase(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
         if let Some(overlapping_key) = self.removals.iter().find(|k| self.updates.contains_key(*k))
         {

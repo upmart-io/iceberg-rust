@@ -55,6 +55,11 @@ mod action;
 pub use action::*;
 mod append;
 mod expire_snapshots;
+mod overwrite;
+mod row_delta;
+mod row_level;
+#[cfg(test)]
+mod row_level_tests;
 mod snapshot;
 mod sort_order;
 mod update_location;
@@ -75,6 +80,8 @@ use crate::table::Table;
 use crate::transaction::action::BoxedTransactionAction;
 pub use crate::transaction::append::FastAppendAction;
 pub use crate::transaction::expire_snapshots::ExpireSnapshotsAction;
+pub use crate::transaction::overwrite::OverwriteAction;
+pub use crate::transaction::row_delta::RowDeltaAction;
 pub use crate::transaction::sort_order::ReplaceSortOrderAction;
 pub use crate::transaction::update_location::UpdateLocationAction;
 pub use crate::transaction::update_properties::UpdatePropertiesAction;
@@ -149,6 +156,16 @@ impl Transaction {
     /// Creates a fast append action.
     pub fn fast_append(&self) -> FastAppendAction {
         FastAppendAction::new()
+    }
+
+    /// Creates an overwrite action: delete live data files and add new ones in one snapshot.
+    pub fn overwrite(&self) -> OverwriteAction {
+        OverwriteAction::new()
+    }
+
+    /// Creates a row delta action: add data files and delete files in one snapshot.
+    pub fn row_delta(&self) -> RowDeltaAction {
+        RowDeltaAction::new()
     }
 
     /// Creates replace sort order action.
@@ -251,7 +268,13 @@ impl Transaction {
         let mut current_table = self.table.clone();
         let mut updates = vec![];
         let mut requirements = vec![];
+        // Row-level actions (the ones that refuse a rebase) record the schema they were built on.
+        let mut after_row_level = false;
+        let mut has_row_level = false;
+        let mut snapshot_actions = 0;
         for action in &self.actions {
+            let schema_before = current_table.metadata().current_schema_id();
+            let updates_before = updates.len();
             let action_commit = Arc::clone(action).commit(&current_table).await?;
             // apply action commit to current_table
             current_table = Self::apply(
@@ -260,6 +283,26 @@ impl Transaction {
                 &mut updates,
                 &mut requirements,
             )?;
+            if after_row_level && current_table.metadata().current_schema_id() != schema_before {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    "A schema change must come before an overwrite or row delta in the same transaction",
+                ));
+            }
+            after_row_level |= action.refuses_rebase();
+            has_row_level |= action.refuses_rebase();
+            if updates[updates_before..]
+                .iter()
+                .any(|u| matches!(u, TableUpdate::AddSnapshot { .. }))
+            {
+                snapshot_actions += 1;
+            }
+            if has_row_level && snapshot_actions > 1 {
+                return Err(Error::new(
+                    ErrorKind::PreconditionFailed,
+                    "An overwrite or row delta cannot share a transaction with another action that adds a snapshot",
+                ));
+            }
         }
 
         Ok(TableCommit::builder()
@@ -287,6 +330,13 @@ impl Transaction {
         if self.table.metadata() != refreshed.metadata()
             || self.table.metadata_location() != refreshed.metadata_location()
         {
+            if self.actions.iter().any(|action| action.refuses_rebase()) {
+                return Err(Error::new(
+                    ErrorKind::CatalogCommitConflicts,
+                    "The table changed since the transaction was built, and an overwrite or row delta is not re-applied to a newer version; build the transaction again on the reloaded table",
+                )
+                .with_retryable(false));
+            }
             // current base is stale, use refreshed as base and re-apply transaction actions
             self.table = refreshed.clone();
         }

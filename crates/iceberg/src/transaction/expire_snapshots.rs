@@ -304,6 +304,10 @@ impl TransactionAction for ExpireSnapshotsAction {
         false
     }
 
+    fn refuses_rebase(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
         let metadata = table.metadata();
         let properties = metadata.table_properties();
