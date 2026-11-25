@@ -39,7 +39,7 @@ pub(super) struct CatalogConfig {
 #[derive(Debug, Serialize, Deserialize)]
 /// Wrapper for all non-2xx error responses from the REST API
 pub struct ErrorResponse {
-    error: ErrorModel,
+    pub(crate) error: ErrorModel,
 }
 
 impl From<ErrorResponse> for Error {

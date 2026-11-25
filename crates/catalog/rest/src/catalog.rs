@@ -48,7 +48,7 @@ use crate::request::HttpRequest;
 use crate::response::HttpResponse;
 use crate::types::{
     CatalogConfig, CommitTableRequest, CommitTableResponse, CreateNamespaceRequest,
-    CreateTableRequest, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
+    CreateTableRequest, ErrorResponse, ListNamespaceResponse, ListTablesResponse, LoadTableResult,
     NamespaceResponse, RegisterTableRequest, RenameTableRequest,
 };
 
@@ -1437,11 +1437,18 @@ impl SessionCatalog for RestSessionCatalog {
                 ));
             }
             StatusCode::CONFLICT => {
-                return Err(Error::new(
+                let mut err = Error::new(
                     ErrorKind::CatalogCommitConflicts,
                     "CatalogCommitConflicts, one or more requirements failed. The client may retry.",
                 )
-                .with_retryable(true));
+                .with_retryable(true);
+                // Keep the server's reason for the refusal.
+                if let Ok(resp) = serde_json::from_slice::<ErrorResponse>(http_response.body()) {
+                    err = err
+                        .with_context("message", resp.error.message)
+                        .with_context("type", resp.error.r#type);
+                }
+                return Err(err);
             }
             StatusCode::INTERNAL_SERVER_ERROR => {
                 return Err(Error::new(
@@ -1662,6 +1669,7 @@ impl RestSessionCatalogBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs::File;
     use std::io::BufReader;
     use std::sync::Arc;
@@ -4144,6 +4152,115 @@ mod tests {
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
         load_table_mock.assert_async().await
+    }
+
+    /// Commits a property change through the stock path, with no retry, to a server that
+    /// answers 409 with `body`.
+    async fn stock_commit_refused_with(body: &str) -> Error {
+        let mut server = Server::new_async().await;
+
+        let config_mock = create_config_mock(&mut server).await;
+
+        let load_table_mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .with_status(200)
+            .with_body_from_file(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "load_table_response.json"
+            ))
+            .expect(1)
+            .create_async()
+            .await;
+
+        let update_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .with_status(409)
+            .with_body(body)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogConfig::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        );
+
+        let table = {
+            let file = File::open(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "create_table_response.json"
+            ))
+            .unwrap();
+            let reader = BufReader::new(file);
+            let resp = serde_json::from_reader::<_, LoadTableResult>(reader).unwrap();
+            let metadata = resp
+                .metadata
+                .into_builder(None)
+                .set_properties(HashMap::from([(
+                    "commit.retry.num-retries".to_string(),
+                    "0".to_string(),
+                )]))
+                .unwrap()
+                .build()
+                .unwrap()
+                .metadata;
+
+            Table::builder()
+                .metadata(metadata)
+                .metadata_location(resp.metadata_location.unwrap())
+                .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+                .file_io(FileIO::new_with_fs())
+                .runtime(test_runtime())
+                .build()
+                .unwrap()
+        };
+
+        let tx = Transaction::new(&table);
+        let err = tx
+            .update_table_properties()
+            .set("k".to_string(), "v".to_string())
+            .apply(tx)
+            .unwrap()
+            .commit(&catalog)
+            .await
+            .unwrap_err();
+
+        config_mock.assert_async().await;
+        load_table_mock.assert_async().await;
+        update_table_mock.assert_async().await;
+        err
+    }
+
+    #[tokio::test]
+    async fn test_update_table_409_keeps_server_message_and_type() {
+        let err = stock_commit_refused_with(
+            r#"{"error": {"message": "Requirement failed: branch main has changed", "type": "CommitFailedException", "code": 409, "stack": ["at Server.commit"]}}"#,
+        )
+        .await;
+
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        assert!(err.retryable());
+        let text = err.to_string();
+        assert!(text.contains("message: Requirement failed: branch main has changed"));
+        assert!(text.contains("type: CommitFailedException"));
+        assert!(!text.contains("Server.commit"));
+    }
+
+    #[tokio::test]
+    async fn test_update_table_409_without_parseable_body_has_no_context() {
+        for body in ["", "not json"] {
+            let err = stock_commit_refused_with(body).await;
+
+            assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+            assert!(err.retryable());
+            assert!(!err.to_string().contains("context"));
+        }
     }
 
     #[tokio::test]
