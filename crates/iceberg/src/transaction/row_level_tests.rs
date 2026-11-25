@@ -25,13 +25,13 @@ use futures::TryStreamExt;
 use parquet::file::properties::WriterProperties;
 use uuid::Uuid;
 
-use crate::arrow::{arrow_schema_to_schema, schema_to_arrow_schema};
+use crate::arrow::{RecordBatchPartitionSplitter, arrow_schema_to_schema, schema_to_arrow_schema};
 use crate::memory::tests::new_memory_catalog;
 use crate::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType,
     Literal, MAIN_BRANCH, ManifestContentType, ManifestEntry, ManifestFile, ManifestListWriter,
     ManifestStatus, ManifestWriterBuilder, NestedField, NestedFieldRef, Operation, PartitionKey,
-    PartitionSpec, PrimitiveType, Schema, SchemaRef, Snapshot, SnapshotReference,
+    PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef, Snapshot, SnapshotReference,
     SnapshotRetention, Struct, StructType, Summary, Transform, Type, UnboundPartitionSpec,
 };
 use crate::table::Table;
@@ -46,6 +46,8 @@ use crate::writer::file_writer::location_generator::{
     DefaultFileNameGenerator, DefaultLocationGenerator,
 };
 use crate::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
+use crate::writer::partitioning::PartitioningWriter;
+use crate::writer::partitioning::fanout_writer::FanoutWriter;
 use crate::writer::{IcebergWriter, IcebergWriterBuilder};
 use crate::{Catalog, ErrorKind, NamespaceIdent, TableCommit, TableCreation, TableUpdate};
 
@@ -2961,4 +2963,329 @@ async fn test_delete_all_under_an_old_spec_with_two_fields_over_a_dropped_source
         .unwrap();
 
     assert!(live_files(&table).await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Delete files across a partition type promotion
+// ---------------------------------------------------------------------------
+
+async fn scan_ids(table: &Table) -> Vec<i64> {
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .select(["id"])
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut ids = vec![];
+    for b in batches {
+        let col = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        ids.extend(col.values().iter().copied());
+    }
+    ids.sort();
+    ids
+}
+
+async fn promote_part(catalog: &impl Catalog, table: &Table) -> Table {
+    let promoted = Schema::builder()
+        .with_schema_id(1)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "part", Type::Primitive(PrimitiveType::Long)).into(),
+        ])
+        .build()
+        .unwrap();
+    catalog
+        .update_table(
+            TableCommit::builder()
+                .ident(table.identifier().clone())
+                .updates(vec![
+                    TableUpdate::AddSchema { schema: promoted },
+                    TableUpdate::SetCurrentSchema { schema_id: -1 },
+                ])
+                .requirements(vec![])
+                .build(),
+        )
+        .await
+        .unwrap()
+}
+
+/// An equality delete in an untouched delete manifest (int partition) still applies to a kept
+/// data file of a rewritten data manifest (promoted, long partition).
+#[tokio::test]
+async fn test_promoted_rewrite_still_matches_an_untouched_delete_manifest() {
+    let (catalog, table) = int_partitioned_table().await;
+    let a = int_file(&table, 1, 1).await;
+    let b = int_file(&table, 2, 1).await;
+    let table = append(&catalog, &table, vec![a.clone(), b.clone()]).await;
+    // Equality delete of id = 1 in partition part = 1 (int), a real file.
+    let schema = table.metadata().current_schema().clone();
+    let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+    let delete_schema =
+        Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+    let key = PartitionKey::new(
+        table.metadata().default_partition_spec().as_ref().clone(),
+        schema.clone(),
+        Struct::from_iter([Some(Literal::int(1))]),
+    );
+    let mut writer =
+        EqualityDeleteFileWriterBuilder::new(rolling(&table, delete_schema, "eqdel"), config)
+            .build(Some(key))
+            .await
+            .unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let del_batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(vec![1i64])) as ArrayRef,
+        Arc::new(arrow_array::Int32Array::from(vec![1])) as ArrayRef,
+    ])
+    .unwrap();
+    writer.write(del_batch).await.unwrap();
+    let delete = writer.close().await.unwrap().remove(0);
+    let tx = Transaction::new(&table);
+    let table = tx
+        .row_delta()
+        .add_delete_files([delete])
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+    assert_eq!(scan_ids(&table).await, vec![2]);
+    let table = promote_part(&catalog, &table).await;
+    assert_eq!(scan_ids(&table).await, vec![2]);
+
+    // Remove B only: A's manifest is rewritten with Long(1); the delete manifest stays Int(1).
+    let table = overwrite(&catalog, &table, vec![b], vec![]).await;
+    assert!(scan_ids(&table).await.is_empty());
+}
+
+/// After a promotion, a row delta's equality delete applies to older data in an untouched
+/// pre-promotion manifest.
+#[tokio::test]
+async fn test_row_delta_after_promotion_applies_to_older_data() {
+    let (catalog, table) = int_partitioned_table().await;
+    let a = int_file(&table, 1, 1).await;
+    let table = append(&catalog, &table, vec![a.clone()]).await;
+    let table = promote_part(&catalog, &table).await;
+    let schema = table.metadata().current_schema().clone();
+    let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+    let delete_schema =
+        Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+    let key = PartitionKey::new(
+        table.metadata().default_partition_spec().as_ref().clone(),
+        schema.clone(),
+        Struct::from_iter([Some(Literal::long(1))]),
+    );
+    let mut writer =
+        EqualityDeleteFileWriterBuilder::new(rolling(&table, delete_schema, "eqdel"), config)
+            .build(Some(key))
+            .await
+            .unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let del_batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(vec![1i64])) as ArrayRef,
+        Arc::new(Int64Array::from(vec![1i64])) as ArrayRef,
+    ])
+    .unwrap();
+    writer.write(del_batch).await.unwrap();
+    let delete = writer.close().await.unwrap().remove(0);
+    let tx = Transaction::new(&table);
+    let table = tx
+        .row_delta()
+        .add_delete_files([delete])
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+    assert!(scan_ids(&table).await.is_empty());
+}
+
+/// Float identity partition: data in an old Float manifest, row delta after promotion writes a
+/// Double-partitioned equality delete. Checks the reader's float widening end to end.
+#[tokio::test]
+async fn test_float_partition_delete_after_promotion_applies_to_older_data() {
+    let catalog = new_memory_catalog().await;
+    let namespace = NamespaceIdent::new(format!("ns-{}", Uuid::new_v4()));
+    catalog
+        .create_namespace(&namespace, HashMap::new())
+        .await
+        .unwrap();
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "f", Type::Primitive(PrimitiveType::Float)).into(),
+        ])
+        .build()
+        .unwrap();
+    let creation = TableCreation::builder()
+        .name("t".to_string())
+        .schema(schema.clone())
+        .partition_spec(
+            UnboundPartitionSpec::builder()
+                .add_partition_field(2, "f", Transform::Identity)
+                .unwrap()
+                .build(),
+        )
+        .format_version(FormatVersion::V2)
+        .build();
+    let table = catalog.create_table(&namespace, creation).await.unwrap();
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(vec![1i64])) as ArrayRef,
+        Arc::new(arrow_array::Float32Array::from(vec![1.5f32])) as ArrayRef,
+    ])
+    .unwrap();
+    let key = PartitionKey::new(
+        table.metadata().default_partition_spec().as_ref().clone(),
+        schema.clone(),
+        Struct::from_iter([Some(Literal::float(1.5f32))]),
+    );
+    let mut writer = DataFileWriterBuilder::new(rolling(&table, schema.clone(), "data"))
+        .build(Some(key))
+        .await
+        .unwrap();
+    writer.write(batch).await.unwrap();
+    let a = writer.close().await.unwrap().remove(0);
+    let table = append(&catalog, &table, vec![a]).await;
+    let promoted = Schema::builder()
+        .with_schema_id(1)
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "f", Type::Primitive(PrimitiveType::Double)).into(),
+        ])
+        .build()
+        .unwrap();
+    let table = catalog
+        .update_table(
+            TableCommit::builder()
+                .ident(table.identifier().clone())
+                .updates(vec![
+                    TableUpdate::AddSchema { schema: promoted },
+                    TableUpdate::SetCurrentSchema { schema_id: -1 },
+                ])
+                .requirements(vec![])
+                .build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan_ids(&table).await, vec![1]);
+    let schema = table.metadata().current_schema().clone();
+    let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+    let delete_schema =
+        Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+    let key = PartitionKey::new(
+        table.metadata().default_partition_spec().as_ref().clone(),
+        schema.clone(),
+        Struct::from_iter([Some(Literal::double(1.5))]),
+    );
+    let mut writer =
+        EqualityDeleteFileWriterBuilder::new(rolling(&table, delete_schema, "eqdel"), config)
+            .build(Some(key))
+            .await
+            .unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let del_batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(vec![1i64])) as ArrayRef,
+        Arc::new(arrow_array::Float64Array::from(vec![1.5f64])) as ArrayRef,
+    ])
+    .unwrap();
+    writer.write(del_batch).await.unwrap();
+    let delete = writer.close().await.unwrap().remove(0);
+    let tx = Transaction::new(&table);
+    let table = tx
+        .row_delta()
+        .add_delete_files([delete])
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+    let ids = scan_ids(&table).await;
+    assert!(ids.is_empty());
+}
+
+/// A table `(id long, p double)` partitioned by identity of `p`.
+async fn double_partitioned_table() -> (impl Catalog, Table) {
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "p", Type::Primitive(PrimitiveType::Double)).into(),
+        ])
+        .build()
+        .unwrap();
+    table_with(schema, &[(2, "p")]).await
+}
+
+/// `rows` of `(id, p)` split by partition and written through a `FanoutWriter`, as data files
+/// or as equality deletes on `id`.
+async fn fanout_files(table: &Table, rows: &[(i64, f64)], deletes: bool) -> Vec<DataFile> {
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    let ps: Vec<f64> = rows.iter().map(|(_, p)| *p).collect();
+    let batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(ids)) as ArrayRef,
+        Arc::new(arrow_array::Float64Array::from(ps)) as ArrayRef,
+    ])
+    .unwrap();
+    let spec = table.metadata().default_partition_spec().clone();
+    let splitter =
+        RecordBatchPartitionSplitter::try_new_with_computed_values(schema.clone(), spec).unwrap();
+    let parts = splitter.split(&batch).unwrap();
+    if deletes {
+        let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+        let delete_schema =
+            Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+        let builder =
+            EqualityDeleteFileWriterBuilder::new(rolling(table, delete_schema, "eqdel"), config);
+        let mut writer = FanoutWriter::new(builder);
+        for (key, batch) in parts {
+            writer.write(key, batch).await.unwrap();
+        }
+        writer.close().await.unwrap()
+    } else {
+        let mut writer =
+            FanoutWriter::new(DataFileWriterBuilder::new(rolling(table, schema, "data")));
+        for (key, batch) in parts {
+            writer.write(key, batch).await.unwrap();
+        }
+        writer.close().await.unwrap()
+    }
+}
+
+/// The bit pattern of a partition's single double value; `Struct` equality ignores a zero's sign.
+fn double_bits(partition: &Struct) -> u64 {
+    match partition.fields() {
+        [Some(Literal::Primitive(PrimitiveLiteral::Double(v)))] => v.0.to_bits(),
+        other => panic!("not a single double: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_equality_delete_in_the_other_zero_partition_applies() {
+    let (catalog, table) = double_partitioned_table().await;
+    let data = fanout_files(&table, &[(1, -0.0), (2, 0.0)], false).await;
+    let deletes = fanout_files(&table, &[(2, 0.0)], true).await;
+    // The writers put both rows under partition -0.0, the delete under +0.0.
+    assert_eq!(data.len(), 1);
+    assert_eq!(double_bits(data[0].partition()), (-0.0_f64).to_bits());
+    assert_eq!(double_bits(deletes[0].partition()), 0.0_f64.to_bits());
+    let table = append(&catalog, &table, data).await;
+    let tx = Transaction::new(&table);
+    let table = tx
+        .row_delta()
+        .add_delete_files(deletes)
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+
+    assert_eq!(scan_ids(&table).await, vec![1]);
 }

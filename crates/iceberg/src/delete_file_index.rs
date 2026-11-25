@@ -26,7 +26,7 @@ use tokio::sync::Notify;
 use crate::metadata_columns::RESERVED_FIELD_ID_DELETE_FILE_PATH;
 use crate::runtime::Runtime;
 use crate::scan::{DeleteFileContext, FileScanTaskDeleteFile};
-use crate::spec::{DataContentType, DataFile, DataFileFormat, PrimitiveLiteral, Struct};
+use crate::spec::{DataContentType, DataFile, DataFileFormat, Literal, PrimitiveLiteral, Struct};
 use crate::{Error, ErrorKind, Result};
 
 /// Index of delete files
@@ -54,8 +54,8 @@ enum DeleteFileIndexState {
 #[derive(Debug)]
 struct PopulatedDeleteFileIndex {
     global_equality_deletes: Vec<Arc<DeleteFileContext>>,
-    eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
-    pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>>,
+    eq_deletes_by_partition: HashMap<PartitionMatchKey, Vec<Arc<DeleteFileContext>>>,
+    pos_deletes_by_partition: HashMap<PartitionMatchKey, Vec<Arc<DeleteFileContext>>>,
     pos_deletes_by_path: HashMap<String, Vec<Arc<DeleteFileContext>>>,
     // V3 deletion vectors, keyed by the data file they apply to (referenced_data_file). At most
     // one exists per data file per snapshot, and when one applies it supersedes any position
@@ -91,6 +91,54 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
         PrimitiveLiteral::String(path) => Some(path.clone()),
         _ => None,
     }
+}
+
+/// One partition value as delete files are matched by.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum MatchValue {
+    /// A float or double, widened to double, by bit pattern, with both zeros as one value and
+    /// every NaN as one value.
+    Floating(u64),
+    Other(Literal),
+}
+
+/// A partition as delete files are matched by.
+type PartitionMatchKey = Vec<Option<MatchValue>>;
+
+fn floating_bits(value: f64) -> u64 {
+    if value.is_nan() {
+        f64::NAN.to_bits()
+    } else if value == 0.0 {
+        // Writers group -0.0 with 0.0 under one partition value, so its sign is not reliable.
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+/// The partition with integer and float values widened to long and double.
+///
+/// A partition value's type can only change within a spec through a promotion of its source
+/// (int to long, float to double; decimals keep their representation), and every match also
+/// compares spec ids, so files written before and after a promotion still match.
+fn partition_key(partition: &Struct) -> PartitionMatchKey {
+    partition
+        .iter()
+        .map(|value| {
+            value.map(|literal| match literal {
+                Literal::Primitive(PrimitiveLiteral::Int(v)) => {
+                    MatchValue::Other(Literal::Primitive(PrimitiveLiteral::Long(i64::from(*v))))
+                }
+                Literal::Primitive(PrimitiveLiteral::Float(v)) => {
+                    MatchValue::Floating(floating_bits(f64::from(v.0)))
+                }
+                Literal::Primitive(PrimitiveLiteral::Double(v)) => {
+                    MatchValue::Floating(floating_bits(v.0))
+                }
+                other => MatchValue::Other(other.clone()),
+            })
+        })
+        .collect()
 }
 
 /// Rebuilds an owned `Error` from the boxed `Error` cached in `DeleteFileIndexState::Failed`.
@@ -192,9 +240,9 @@ impl PopulatedDeleteFileIndex {
     /// 4. Equality deletes stored with an unpartitioned spec are applied as global
     ///    deletes, per the spec. All other equality deletes are indexed by partition.
     fn new(files: Vec<DeleteFileContext>) -> Result<PopulatedDeleteFileIndex> {
-        let mut eq_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
+        let mut eq_deletes_by_partition: HashMap<PartitionMatchKey, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
-        let mut pos_deletes_by_partition: HashMap<Struct, Vec<Arc<DeleteFileContext>>> =
+        let mut pos_deletes_by_partition: HashMap<PartitionMatchKey, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
         let mut pos_deletes_by_path: HashMap<String, Vec<Arc<DeleteFileContext>>> =
             HashMap::default();
@@ -260,7 +308,7 @@ impl PopulatedDeleteFileIndex {
                         pos_deletes_by_path.entry(path).or_default().push(arc_ctx);
                     } else {
                         pos_deletes_by_partition
-                            .entry(partition.clone())
+                            .entry(partition_key(partition))
                             .or_default()
                             .push(arc_ctx);
                     }
@@ -271,7 +319,7 @@ impl PopulatedDeleteFileIndex {
                         global_equality_deletes.push(arc_ctx);
                     } else {
                         eq_deletes_by_partition
-                            .entry(partition.clone())
+                            .entry(partition_key(partition))
                             .or_default()
                             .push(arc_ctx);
                     }
@@ -313,7 +361,8 @@ impl PopulatedDeleteFileIndex {
             })
             .for_each(|delete| results.push(delete.as_ref().into()));
 
-        if let Some(deletes) = self.eq_deletes_by_partition.get(data_file.partition()) {
+        let partition = partition_key(data_file.partition());
+        if let Some(deletes) = self.eq_deletes_by_partition.get(&partition) {
             deletes
                 .iter()
                 // filter that returns true if the provided delete file's sequence number is **greater than** `seq_num`
@@ -336,7 +385,7 @@ impl PopulatedDeleteFileIndex {
             // A file path belongs to exactly one partition for its lifetime, so an exact path
             // match already implies partition equality; this checks that the manifest agrees,
             // per the spec's explicit partition-equality condition for deletion vectors.
-            if data_file.partition() != dv_data_file.partition()
+            if partition != partition_key(dv_data_file.partition())
                 || data_file.partition_spec_id != dv.partition_spec_id
             {
                 return Err(Error::new(
@@ -369,7 +418,7 @@ impl PopulatedDeleteFileIndex {
             return Ok(results);
         }
 
-        if let Some(deletes) = self.pos_deletes_by_partition.get(data_file.partition()) {
+        if let Some(deletes) = self.pos_deletes_by_partition.get(&partition) {
             deletes
                 .iter()
                 // filter that returns true if the provided delete file's sequence number is **greater than or equal to** `seq_num`
@@ -1310,6 +1359,99 @@ mod tests {
             .file_size_in_bytes(60)
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn test_partition_key_joins_both_zeros_and_widens_promoted_types() {
+        let key = |l: Literal| partition_key(&Struct::from_iter([Some(l)]));
+
+        assert_eq!(key(Literal::float(-0.0_f32)), key(Literal::float(0.0_f32)));
+        assert_eq!(key(Literal::double(-0.0)), key(Literal::double(0.0)));
+        assert_eq!(key(Literal::float(-0.0_f32)), key(Literal::double(0.0)));
+        assert_eq!(key(Literal::float(-0.0_f32)), key(Literal::double(-0.0)));
+        assert_ne!(
+            key(Literal::double(0.0)),
+            key(Literal::double(f64::MIN_POSITIVE))
+        );
+        assert_eq!(key(Literal::float(1.5_f32)), key(Literal::double(1.5)));
+        assert_eq!(
+            key(Literal::float(f32::NAN)),
+            key(Literal::double(f64::NAN))
+        );
+        assert_eq!(key(Literal::int(1)), key(Literal::long(1)));
+        assert_ne!(key(Literal::int(1)), key(Literal::long(2)));
+    }
+
+    #[test]
+    fn test_zero_partitions_of_either_sign_share_deletes() {
+        let spec_id = 1;
+        let index_for = |delete_partition: Literal| {
+            let partition = Struct::from_iter([Some(delete_partition)]);
+            let deletes = vec![
+                build_added_manifest_entry(5, &build_partitioned_eq_delete(&partition, spec_id)),
+                build_added_manifest_entry(5, &build_partitioned_pos_delete(&partition, spec_id)),
+            ];
+            PopulatedDeleteFileIndex::new(
+                deletes
+                    .into_iter()
+                    .map(|entry| DeleteFileContext {
+                        manifest_entry: entry.into(),
+                        partition_spec_id: spec_id,
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let matches = |index: &PopulatedDeleteFileIndex, data_partition: Literal| {
+            let data =
+                build_partitioned_data_file(&Struct::from_iter([Some(data_partition)]), spec_id);
+            index
+                .get_deletes_for_data_file(&data, Some(1))
+                .unwrap()
+                .len()
+        };
+
+        // Under float, under double, and across a float to double promotion.
+        let float_plus = index_for(Literal::float(0.0_f32));
+        assert_eq!(matches(&float_plus, Literal::float(-0.0_f32)), 2);
+        assert_eq!(matches(&float_plus, Literal::float(0.0_f32)), 2);
+        let double_plus = index_for(Literal::double(0.0));
+        assert_eq!(matches(&double_plus, Literal::double(-0.0)), 2);
+        assert_eq!(matches(&double_plus, Literal::double(0.0)), 2);
+        assert_eq!(matches(&double_plus, Literal::float(-0.0_f32)), 2);
+        assert_eq!(matches(&double_plus, Literal::float(0.0_f32)), 2);
+        assert_eq!(matches(&double_plus, Literal::double(1.0)), 0);
+        let double_minus = index_for(Literal::double(-0.0));
+        assert_eq!(matches(&double_minus, Literal::float(0.0_f32)), 2);
+    }
+
+    #[test]
+    fn test_partitioned_pos_delete_matches_across_a_promotion() {
+        let spec_id = 1;
+        let deletes = vec![build_added_manifest_entry(
+            5,
+            &build_partitioned_pos_delete(&Struct::from_iter([Some(Literal::long(7))]), spec_id),
+        )];
+        let index = PopulatedDeleteFileIndex::new(
+            deletes
+                .into_iter()
+                .map(|entry| DeleteFileContext {
+                    manifest_entry: entry.into(),
+                    partition_spec_id: spec_id,
+                })
+                .collect(),
+        )
+        .unwrap();
+        let old_data =
+            build_partitioned_data_file(&Struct::from_iter([Some(Literal::int(7))]), spec_id);
+
+        assert_eq!(
+            index
+                .get_deletes_for_data_file(&old_data, Some(1))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     fn build_unpartitioned_eq_delete() -> DataFile {
