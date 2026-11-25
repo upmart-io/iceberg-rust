@@ -3631,3 +3631,89 @@ async fn test_partition_filters_on_a_promoted_negative_zero() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Row filters and page indexes on data files written before a promotion
+// ---------------------------------------------------------------------------
+
+/// Ids of the rows `filter` returns, with page-index row selection on or off.
+async fn filtered_ids(table: &Table, filter: Predicate, row_selection: bool) -> Vec<i64> {
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .with_filter(filter)
+        .with_row_selection_enabled(row_selection)
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut ids: Vec<i64> = batches
+        .iter()
+        .flat_map(|b| {
+            let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            ids.values().to_vec()
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn test_filter_out_of_the_old_range_after_promoting_an_int_source() {
+    let table = rows_across_a_promotion(PrimitiveType::Int, PrimitiveType::Long, 1.0, 2.0).await;
+    let p = || Reference::new("p");
+
+    for row_selection in [false, true] {
+        assert_eq!(
+            filtered_ids(
+                &table,
+                p().less_than(Datum::long(3_000_000_000_i64)),
+                row_selection
+            )
+            .await,
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            filtered_ids(
+                &table,
+                p().not_equal_to(Datum::long(3_000_000_000_i64)),
+                row_selection
+            )
+            .await,
+            vec![1, 2, 3]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_filter_keeps_a_float_that_widens_above_the_literal() {
+    let table =
+        rows_across_a_promotion(PrimitiveType::Float, PrimitiveType::Double, 1.1, 2.5).await;
+    let p = || Reference::new("p");
+
+    // 1.1f32 widens to 1.100000023841858, above the double 1.1; the new row holds 1.1 exactly.
+    for row_selection in [false, true] {
+        assert_eq!(
+            filtered_ids(&table, p().greater_than(Datum::double(1.1)), row_selection).await,
+            vec![1, 2]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_page_index_selection_after_promoting_an_int_source() {
+    let table = rows_across_a_promotion(PrimitiveType::Int, PrimitiveType::Long, 1.0, 2.0).await;
+    let p = || Reference::new("p");
+
+    assert_eq!(
+        filtered_ids(&table, p().less_than(Datum::long(2)), true).await,
+        vec![1, 3]
+    );
+    assert_eq!(
+        filtered_ids(&table, p().is_in([Datum::long(1), Datum::long(7)]), true).await,
+        vec![1, 3]
+    );
+}
