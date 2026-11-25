@@ -55,6 +55,10 @@ impl UpdateLocationAction {
 
 #[async_trait]
 impl TransactionAction for UpdateLocationAction {
+    fn has_fixed_commit_uuid(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
         let updates: Vec<TableUpdate>;
         if let Some(location) = self.location.clone() {

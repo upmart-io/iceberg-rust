@@ -93,6 +93,10 @@ impl ReplaceSortOrderAction {
 
 #[async_trait]
 impl TransactionAction for ReplaceSortOrderAction {
+    fn has_fixed_commit_uuid(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
         let current_schema = table.metadata().current_schema();
         let sort_fields: Result<Vec<SortField>> = self

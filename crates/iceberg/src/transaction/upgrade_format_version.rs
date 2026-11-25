@@ -59,6 +59,10 @@ impl UpgradeFormatVersionAction {
 
 #[async_trait]
 impl TransactionAction for UpgradeFormatVersionAction {
+    fn has_fixed_commit_uuid(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
         let format_version = self.format_version.ok_or_else(|| {
             Error::new(

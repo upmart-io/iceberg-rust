@@ -3256,6 +3256,7 @@ pub async fn iceberg::transaction::Transaction::commit(self, catalog: &dyn icebe
 pub fn iceberg::transaction::Transaction::expire_snapshots(&self) -> iceberg::transaction::ExpireSnapshotsAction
 pub fn iceberg::transaction::Transaction::fast_append(&self) -> iceberg::transaction::FastAppendAction
 pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> Self
+pub async fn iceberg::transaction::Transaction::prepare_commit(self) -> iceberg::Result<iceberg::TableCommit>
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction
 pub fn iceberg::transaction::Transaction::update_schema(&self) -> iceberg::transaction::UpdateSchemaAction
@@ -3812,10 +3813,15 @@ impl iceberg::SessionContext
 pub fn iceberg::SessionContext::builder() -> SessionContextBuilder<((), (), (), ())>
 pub struct iceberg::TableCommit
 impl iceberg::TableCommit
+pub fn iceberg::TableCommit::add_requirement(&mut self, requirement: iceberg::TableRequirement)
 pub fn iceberg::TableCommit::apply(self, table: iceberg::table::Table) -> iceberg::Result<iceberg::table::Table>
 pub fn iceberg::TableCommit::identifier(&self) -> &iceberg::TableIdent
+pub fn iceberg::TableCommit::requirements(&self) -> &[iceberg::TableRequirement]
 pub fn iceberg::TableCommit::take_requirements(&mut self) -> alloc::vec::Vec<iceberg::TableRequirement>
 pub fn iceberg::TableCommit::take_updates(&mut self) -> alloc::vec::Vec<iceberg::TableUpdate>
+pub fn iceberg::TableCommit::updates(&self) -> &[iceberg::TableUpdate]
+impl core::clone::Clone for iceberg::TableCommit
+pub fn iceberg::TableCommit::clone(&self) -> iceberg::TableCommit
 impl core::fmt::Debug for iceberg::TableCommit
 pub fn iceberg::TableCommit::fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl iceberg::TableCommit

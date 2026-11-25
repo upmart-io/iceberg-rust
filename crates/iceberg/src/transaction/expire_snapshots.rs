@@ -300,6 +300,10 @@ struct ExpirePlan {
 
 #[async_trait]
 impl TransactionAction for ExpireSnapshotsAction {
+    fn has_fixed_commit_uuid(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
         let metadata = table.metadata();
         let properties = metadata.table_properties();

@@ -70,6 +70,10 @@ impl UpdateStatisticsAction {
 
 #[async_trait]
 impl TransactionAction for UpdateStatisticsAction {
+    fn has_fixed_commit_uuid(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
         let mut updates: Vec<TableUpdate> = vec![];
 

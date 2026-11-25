@@ -333,6 +333,10 @@ fn rebuild_field(
 
 #[async_trait]
 impl TransactionAction for UpdateSchemaAction {
+    fn has_fixed_commit_uuid(&self) -> bool {
+        false
+    }
+
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
         let base_schema = table.metadata().current_schema();
         let mut last_column_id = table.metadata().last_column_id();

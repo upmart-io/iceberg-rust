@@ -107,6 +107,10 @@ impl TransactionAction for FastAppendAction {
             .commit(FastAppendOperation, DefaultManifestProcess)
             .await
     }
+
+    fn has_fixed_commit_uuid(&self) -> bool {
+        self.commit_uuid.is_some()
+    }
 }
 
 struct FastAppendOperation;

@@ -1667,6 +1667,7 @@ mod tests {
     use std::sync::Arc;
 
     use chrono::{TimeZone, Utc};
+    use iceberg::TableRequirement;
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::spec::{
         FormatVersion, NestedField, NullOrder, Operation, PrimitiveType, Schema, Snapshot,
@@ -1674,7 +1675,7 @@ mod tests {
         UnboundPartitionField, UnboundPartitionSpec,
     };
     use iceberg::test_utils::test_runtime;
-    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
     use mockito::{Mock, Server, ServerGuard};
     use serde_json::json;
     use uuid::uuid;
@@ -4225,6 +4226,106 @@ mod tests {
                 .message()
                 .contains("does not exist")
         );
+
+        config_mock.assert_async().await;
+        update_table_mock.assert_async().await;
+        load_table_mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_prepared_commit_body_holds_exactly_its_requirements_and_updates() {
+        let mut server = Server::new_async().await;
+
+        let config_mock = create_config_mock(&mut server).await;
+
+        let load_table_mock = server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let table = {
+            let file = File::open(format!(
+                "{}/testdata/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                "create_table_response.json"
+            ))
+            .unwrap();
+            let reader = BufReader::new(file);
+            let resp = serde_json::from_reader::<_, LoadTableResult>(reader).unwrap();
+
+            Table::builder()
+                .metadata(resp.metadata)
+                .metadata_location(resp.metadata_location.unwrap())
+                .identifier(TableIdent::from_strs(["ns1", "test1"]).unwrap())
+                .file_io(FileIO::new_with_fs())
+                .runtime(test_runtime())
+                .build()
+                .unwrap()
+        };
+
+        let tx = Transaction::new(&table);
+        let mut commit = tx
+            .update_schema()
+            .add_column(AddColumn::optional(
+                "added",
+                Type::Primitive(PrimitiveType::Int),
+            ))
+            .apply(tx)
+            .unwrap()
+            .prepare_commit()
+            .await
+            .unwrap();
+        let metadata = table.metadata();
+        commit.add_requirement(TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id: metadata.current_snapshot_id(),
+        });
+        commit.add_requirement(TableRequirement::DefaultSpecIdMatch {
+            default_spec_id: metadata.default_partition_spec_id(),
+        });
+
+        // The schema change's own requirement, the table uuid, then the two added ones.
+        let requirements = json!([
+            {"type": "assert-current-schema-id", "current-schema-id": 0},
+            {"type": "assert-table-uuid", "uuid": "bf289591-dcc0-4234-ad4f-5c3eed811a29"},
+            {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null},
+            {"type": "assert-default-spec-id", "default-spec-id": 0},
+        ]);
+        let updates = serde_json::to_value(commit.updates()).unwrap();
+        assert_eq!(
+            updates
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| u["action"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["add-schema", "set-current-schema"]
+        );
+        let update_table_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .match_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                body["requirements"] == requirements && body["updates"] == updates
+            })
+            .with_status(409)
+            .create_async()
+            .await;
+
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogConfig::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        );
+
+        let err = catalog.update_table(commit).await.unwrap_err();
+
+        // An unmatched body gets mockito's 501, which is not a commit conflict.
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
 
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;

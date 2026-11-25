@@ -47,6 +47,9 @@ pub(crate) trait TransactionAction: AsAny + Sync + Send {
     /// An `ActionCommit` containing table updates and table requirements,
     /// or an error if the commit fails.
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit>;
+
+    /// Whether the caller fixed the commit uuid that names the files this action writes.
+    fn has_fixed_commit_uuid(&self) -> bool;
 }
 
 /// A helper trait for applying a `TransactionAction` to a `Transaction`.
@@ -122,6 +125,10 @@ mod tests {
 
     #[async_trait]
     impl TransactionAction for TestAction {
+        fn has_fixed_commit_uuid(&self) -> bool {
+            false
+        }
+
         async fn commit(self: Arc<Self>, _table: &Table) -> Result<ActionCommit> {
             Ok(ActionCommit::new(
                 vec![TableUpdate::SetLocation {

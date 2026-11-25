@@ -371,7 +371,7 @@ pub struct TableCreation {
 /// The builder is marked as private since it's dangerous and error-prone to construct
 /// [`TableCommit`] directly.
 /// Users are supposed to use [`crate::transaction::Transaction`] to update table.
-#[derive(Debug, TypedBuilder)]
+#[derive(Debug, Clone, TypedBuilder)]
 #[builder(build_method(vis = "pub(crate)"))]
 pub struct TableCommit {
     /// The table ident.
@@ -390,7 +390,26 @@ impl TableCommit {
         &self.ident
     }
 
-    /// Take all requirements.
+    /// Return the requirements the catalog checks before applying the updates.
+    pub fn requirements(&self) -> &[TableRequirement] {
+        &self.requirements
+    }
+
+    /// Return the updates.
+    pub fn updates(&self) -> &[TableUpdate] {
+        &self.updates
+    }
+
+    /// Add a requirement the catalog must check before applying the updates.
+    ///
+    /// Requirements are the catalog's main conflict detection: removing them, e.g. with
+    /// [`TableCommit::take_requirements`], lets an append with no parent move `main` past
+    /// another writer's snapshot.
+    pub fn add_requirement(&mut self, requirement: TableRequirement) {
+        self.requirements.push(requirement);
+    }
+
+    /// Take all requirements; without them the catalog checks none of the captured state.
     pub fn take_requirements(&mut self) -> Vec<TableRequirement> {
         take(&mut self.requirements)
     }

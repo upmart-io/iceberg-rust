@@ -81,7 +81,7 @@ pub use crate::transaction::update_properties::UpdatePropertiesAction;
 pub use crate::transaction::update_schema::UpdateSchemaAction;
 pub use crate::transaction::update_statistics::UpdateStatisticsAction;
 pub use crate::transaction::upgrade_format_version::UpgradeFormatVersionAction;
-use crate::{Catalog, TableCommit, TableRequirement, TableUpdate};
+use crate::{Catalog, Error, ErrorKind, TableCommit, TableRequirement, TableUpdate};
 
 /// Table transaction.
 #[derive(Clone)]
@@ -195,6 +195,80 @@ impl Transaction {
         .1
     }
 
+    /// Builds the commit against the base table with no reload; send it once with
+    /// [`Catalog::update_table`].
+    ///
+    /// The catalog checks only the requirements the actions emit, plus the base table's uuid.
+    /// A property, location, statistics or format version update pins nothing else, so it still
+    /// applies after another writer's commit; pin the base with [`TableCommit::add_requirement`]
+    /// and [`TableRequirement::RefSnapshotIdMatch`]. The manifests it writes are orphaned if the
+    /// commit is never applied, and a commit conflict after an unknown outcome does not prove
+    /// that an earlier send failed.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::PreconditionFailed`] if the table is read-only, the transaction has no
+    /// actions, or a fast append has a fixed commit uuid, whose manifests a second build would
+    /// overwrite. Errors from building the actions, such as schema validation or I/O, are
+    /// returned as they are.
+    pub async fn prepare_commit(self) -> Result<TableCommit> {
+        if self.table.readonly() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot modify a read-only table",
+            )
+            .with_context("table", self.table.identifier().to_string()));
+        }
+        if self.actions.is_empty() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot prepare a commit without actions",
+            ));
+        }
+        if self
+            .actions
+            .iter()
+            .any(|action| action.has_fixed_commit_uuid())
+        {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot prepare a commit for an action with a fixed commit uuid",
+            ));
+        }
+        let mut commit = self.build_commit().await?;
+        let uuid = self.table.metadata().uuid();
+        if !commit
+            .requirements()
+            .iter()
+            .any(|r| matches!(r, TableRequirement::UuidMatch { .. }))
+        {
+            commit.add_requirement(TableRequirement::UuidMatch { uuid });
+        }
+        Ok(commit)
+    }
+
+    async fn build_commit(&self) -> Result<TableCommit> {
+        let mut current_table = self.table.clone();
+        let mut updates = vec![];
+        let mut requirements = vec![];
+        for action in &self.actions {
+            let action_commit = Arc::clone(action).commit(&current_table).await?;
+            // apply action commit to current_table
+            current_table = Self::apply(
+                current_table,
+                action_commit,
+                &mut updates,
+                &mut requirements,
+            )?;
+        }
+
+        Ok(TableCommit::builder()
+            .ident(self.table.identifier().to_owned())
+            .updates(updates)
+            .requirements(requirements)
+            .build())
+    }
+
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
         Ok(ExponentialBuilder::new()
             .with_min_delay(Duration::from_millis(props.commit_min_retry_wait_ms()?))
@@ -217,26 +291,7 @@ impl Transaction {
             self.table = refreshed.clone();
         }
 
-        let mut current_table = self.table.clone();
-        let mut existing_updates: Vec<TableUpdate> = vec![];
-        let mut existing_requirements: Vec<TableRequirement> = vec![];
-
-        for action in &self.actions {
-            let action_commit = Arc::clone(action).commit(&current_table).await?;
-            // apply action commit to current_table
-            current_table = Self::apply(
-                current_table,
-                action_commit,
-                &mut existing_updates,
-                &mut existing_requirements,
-            )?;
-        }
-
-        let table_commit = TableCommit::builder()
-            .ident(self.table.identifier().to_owned())
-            .updates(existing_updates)
-            .requirements(existing_requirements)
-            .build();
+        let table_commit = self.build_commit().await?;
 
         catalog.update_table(table_commit).await
     }
@@ -254,13 +309,13 @@ mod tests {
     use crate::io::FileIO;
     use crate::memory::tests::new_memory_catalog;
     use crate::spec::{
-        DataContentType, DataFileBuilder, DataFileFormat, Literal, Struct, TableMetadata,
-        TableProperties,
+        DataContentType, DataFileBuilder, DataFileFormat, Literal, MAIN_BRANCH, Struct,
+        TableMetadata, TableProperties,
     };
     use crate::table::Table;
     use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent};
+    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement};
 
     pub fn make_v1_table() -> Table {
         let file = File::open(format!(
@@ -520,6 +575,202 @@ mod tests {
             assert_eq!(err.message(), "Commit conflict");
             assert!(err.retryable(), "Error should be retryable");
         }
+    }
+
+    /// A transaction on `table` that fast-appends one data file at `path`.
+    fn append_transaction(table: &Table, path: &str) -> Transaction {
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(path.to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let tx = Transaction::new(table);
+        tx.fast_append()
+            .add_data_files(vec![file])
+            .apply(tx)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_prepared_commit_refused_when_stale_where_commit_lands() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let base = append_transaction(&empty, "test/base.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let stale = append_transaction(&base, "test/late.parquet");
+        let prepared = stale.clone().prepare_commit().await.unwrap();
+        let b = append_transaction(&base, "test/b.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let b_id = b.metadata().current_snapshot_id().unwrap();
+
+        let err = catalog.update_table(prepared).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        let head = catalog.load_table(base.identifier()).await.unwrap();
+        assert_eq!(head.metadata().current_snapshot_id(), Some(b_id));
+
+        let landed = stale.commit(&catalog).await.unwrap();
+        let landed_head = landed.metadata().current_snapshot().unwrap();
+        assert_ne!(landed_head.snapshot_id(), b_id);
+        assert_eq!(landed_head.parent_snapshot_id(), Some(b_id));
+    }
+
+    #[tokio::test]
+    async fn test_commit_prepared_on_a_stale_table_pins_its_snapshot_and_is_refused() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let base = append_transaction(&empty, "test/base.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let base_id = base.metadata().current_snapshot_id().unwrap();
+        let b = append_transaction(&base, "test/b.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+
+        let prepared = append_transaction(&base, "test/late.parquet")
+            .prepare_commit()
+            .await
+            .unwrap();
+
+        assert!(
+            prepared
+                .requirements()
+                .contains(&TableRequirement::RefSnapshotIdMatch {
+                    r#ref: MAIN_BRANCH.to_string(),
+                    snapshot_id: Some(base_id),
+                })
+        );
+        let err = catalog.update_table(prepared).await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        let head = catalog.load_table(base.identifier()).await.unwrap();
+        assert_eq!(
+            head.metadata().current_snapshot_id(),
+            b.metadata().current_snapshot_id()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepared_commit_pins_base_snapshot_and_keeps_added_requirements() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let base = append_transaction(&empty, "test/base.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let base_id = base.metadata().current_snapshot_id().unwrap();
+
+        let mut prepared = append_transaction(&base, "test/a.parquet")
+            .prepare_commit()
+            .await
+            .unwrap();
+        assert_eq!(prepared.requirements(), [
+            TableRequirement::UuidMatch {
+                uuid: base.metadata().uuid()
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: Some(base_id)
+            },
+        ]);
+
+        let added = TableRequirement::RefSnapshotIdMatch {
+            r#ref: "audit".to_string(),
+            snapshot_id: None,
+        };
+        prepared.add_requirement(added.clone());
+        assert_eq!(prepared.requirements().last(), Some(&added));
+        assert_eq!(prepared.requirements().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_commit_with_fixed_commit_uuid_fails_and_writes_nothing() {
+        let table = make_v2_minimal_table();
+        let commit_uuid = uuid::Uuid::now_v7();
+        let manifest = format!(
+            "{}/{commit_uuid}-m0.avro",
+            table.metadata().metadata_location().unwrap()
+        );
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/fixed.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(table.metadata().default_partition_spec_id())
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let tx = tx
+            .fast_append()
+            .set_commit_uuid(commit_uuid)
+            .add_data_files(vec![file])
+            .apply(tx)
+            .unwrap();
+
+        let err = tx.clone().prepare_commit().await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert!(!table.file_io().exists(&manifest).await.unwrap());
+        // The same actions built without the check do write that manifest.
+        tx.build_commit().await.unwrap();
+        assert!(table.file_io().exists(&manifest).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_prepare_commit_asserts_table_uuid_when_actions_require_nothing() {
+        let table = make_v2_minimal_table();
+
+        let commit = create_test_transaction(&table)
+            .prepare_commit()
+            .await
+            .unwrap();
+
+        assert_eq!(commit.requirements(), [TableRequirement::UuidMatch {
+            uuid: table.metadata().uuid()
+        }]);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_commit_without_actions_fails() {
+        let err = Transaction::new(&make_v2_minimal_table())
+            .prepare_commit()
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_commit_on_readonly_table_fails() {
+        let table = make_v2_minimal_table();
+        let readonly = Table::builder()
+            .metadata(table.metadata_ref())
+            .identifier(table.identifier().clone())
+            .file_io(table.file_io().clone())
+            .runtime(test_runtime())
+            .readonly(true)
+            .build()
+            .unwrap();
+
+        let err = create_test_transaction(&readonly)
+            .prepare_commit()
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(err.message(), "Cannot modify a read-only table");
     }
 
     #[tokio::test]
