@@ -26,6 +26,7 @@ use parquet::file::properties::WriterProperties;
 use uuid::Uuid;
 
 use crate::arrow::{RecordBatchPartitionSplitter, arrow_schema_to_schema, schema_to_arrow_schema};
+use crate::expr::{Predicate, Reference};
 use crate::memory::tests::new_memory_catalog;
 use crate::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, ListType,
@@ -3288,4 +3289,147 @@ async fn test_equality_delete_in_the_other_zero_partition_applies() {
         .unwrap();
 
     assert_eq!(scan_ids(&table).await, vec![1]);
+}
+
+// ---------------------------------------------------------------------------
+// Partition filters across a partition type promotion
+// ---------------------------------------------------------------------------
+
+/// `(id long, p <narrow>)` partitioned by identity(p).
+async fn table_partitioned_by(narrow: PrimitiveType) -> (impl Catalog, Table) {
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "p", Type::Primitive(narrow)).into(),
+        ])
+        .build()
+        .unwrap();
+    table_with(schema, &[(2, "p")]).await
+}
+
+/// A data file of the row `(id, p)`, with `p` written as the current type of the column.
+async fn one_row_file(table: &Table, id: i64, p: f64) -> DataFile {
+    let schema = table.metadata().current_schema().clone();
+    let (column, value): (ArrayRef, Literal) =
+        match schema.field_by_id(2).unwrap().field_type.as_ref() {
+            Type::Primitive(PrimitiveType::Int) => (
+                Arc::new(arrow_array::Int32Array::from(vec![p as i32])),
+                Literal::int(p as i32),
+            ),
+            Type::Primitive(PrimitiveType::Long) => (
+                Arc::new(Int64Array::from(vec![p as i64])),
+                Literal::long(p as i64),
+            ),
+            Type::Primitive(PrimitiveType::Float) => (
+                Arc::new(arrow_array::Float32Array::from(vec![p as f32])),
+                Literal::float(p as f32),
+            ),
+            _ => (
+                Arc::new(arrow_array::Float64Array::from(vec![p])),
+                Literal::double(p),
+            ),
+        };
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from(vec![id])) as ArrayRef,
+        column,
+    ])
+    .unwrap();
+    let spec = table.metadata().default_partition_spec().as_ref().clone();
+    let key = PartitionKey::new(spec, schema.clone(), Struct::from_iter([Some(value)]));
+    let mut writer = DataFileWriterBuilder::new(rolling(table, schema, "data"))
+        .build(Some(key))
+        .await
+        .unwrap();
+    writer.write(batch).await.unwrap();
+    writer.close().await.unwrap().remove(0)
+}
+
+/// Rows `(1, 1)` and `(2, 2)` written as `narrow`, then `p` promoted to `wide`, then `(3, 1)`.
+async fn rows_across_a_promotion(
+    narrow: PrimitiveType,
+    wide: PrimitiveType,
+    one: f64,
+    two: f64,
+) -> Table {
+    let (catalog, table) = table_partitioned_by(narrow).await;
+    let files = vec![
+        one_row_file(&table, 1, one).await,
+        one_row_file(&table, 2, two).await,
+    ];
+    let table = append(&catalog, &table, files).await;
+    let table = set_current_schema(&catalog, &table, vec![
+        NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+        NestedField::optional(2, "p", Type::Primitive(wide)).into(),
+    ])
+    .await;
+    let c = one_row_file(&table, 3, one).await;
+    append(&catalog, &table, vec![c]).await
+}
+
+async fn filtered_rows(table: &Table, filter: Predicate) -> Vec<(i64, String)> {
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .with_filter(filter)
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut out = vec![];
+    for b in batches {
+        let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let ps =
+            arrow_cast::display::ArrayFormatter::try_new(b.column(1).as_ref(), &Default::default())
+                .unwrap();
+        for i in 0..b.num_rows() {
+            out.push((ids.value(i), ps.value(i).to_string()));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn test_partition_filter_after_promoting_an_int_source() {
+    let table = rows_across_a_promotion(PrimitiveType::Int, PrimitiveType::Long, 1.0, 2.0).await;
+    let p = || Reference::new("p");
+
+    let expected = rows(&[(1, "1"), (3, "1")]);
+    assert_eq!(
+        filtered_rows(&table, p().equal_to(Datum::long(1))).await,
+        expected
+    );
+    assert_eq!(
+        filtered_rows(&table, p().less_than(Datum::long(2))).await,
+        expected
+    );
+    assert_eq!(
+        filtered_rows(&table, p().is_in([Datum::long(1), Datum::long(7)])).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn test_partition_filter_after_promoting_a_float_source() {
+    let table =
+        rows_across_a_promotion(PrimitiveType::Float, PrimitiveType::Double, 1.5, 2.5).await;
+    let p = || Reference::new("p");
+
+    let expected = rows(&[(1, "1.5"), (3, "1.5")]);
+    assert_eq!(
+        filtered_rows(&table, p().equal_to(Datum::double(1.5))).await,
+        expected
+    );
+    assert_eq!(
+        filtered_rows(&table, p().less_than(Datum::double(2.0))).await,
+        expected
+    );
+    assert_eq!(
+        filtered_rows(&table, p().is_in([Datum::double(1.5), Datum::double(7.0)])).await,
+        expected
+    );
 }

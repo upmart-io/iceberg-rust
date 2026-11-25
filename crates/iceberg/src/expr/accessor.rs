@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use serde_derive::{Deserialize, Serialize};
 
-use crate::spec::{Datum, Literal, PrimitiveType, Struct};
+use crate::spec::{Datum, Literal, PrimitiveLiteral, PrimitiveType, Struct};
 use crate::{Error, ErrorKind, Result};
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -60,9 +60,10 @@ impl StructAccessor {
         match &self.inner {
             None => match &container[self.position] {
                 None => Ok(None),
-                Some(Literal::Primitive(literal)) => {
-                    Ok(Some(Datum::new(self.r#type().clone(), literal.clone())))
-                }
+                Some(Literal::Primitive(literal)) => Ok(Some(Datum::new(
+                    self.r#type().clone(),
+                    promoted_literal(self.r#type(), literal).unwrap_or_else(|| literal.clone()),
+                ))),
                 Some(_) => Err(Error::new(
                     ErrorKind::Unexpected,
                     "Expected Literal to be Primitive",
@@ -79,6 +80,22 @@ impl StructAccessor {
                 }
             }
         }
+    }
+}
+
+/// `literal` as `ty` when it was written before its field was promoted to `ty`, as readers read it.
+pub(crate) fn promoted_literal(
+    ty: &PrimitiveType,
+    literal: &PrimitiveLiteral,
+) -> Option<PrimitiveLiteral> {
+    match (ty, literal) {
+        (PrimitiveType::Long, PrimitiveLiteral::Int(v)) => {
+            Some(PrimitiveLiteral::Long((*v).into()))
+        }
+        (PrimitiveType::Double, PrimitiveLiteral::Float(v)) => {
+            Some(PrimitiveLiteral::Double(f64::from(v.0).into()))
+        }
+        _ => None,
     }
 }
 
@@ -149,5 +166,17 @@ mod tests {
         ]);
 
         assert_eq!(accessor.get(&test_struct).unwrap(), None);
+    }
+
+    #[test]
+    fn test_accessor_promotes_a_value_written_before_a_promotion() {
+        let test_struct =
+            Struct::from_iter(vec![Some(Literal::int(1)), Some(Literal::float(1.5_f32))]);
+
+        let long = StructAccessor::new(0, PrimitiveType::Long);
+        let double = StructAccessor::new(1, PrimitiveType::Double);
+
+        assert_eq!(long.get(&test_struct).unwrap(), Some(Datum::long(1)));
+        assert_eq!(double.get(&test_struct).unwrap(), Some(Datum::double(1.5)));
     }
 }
