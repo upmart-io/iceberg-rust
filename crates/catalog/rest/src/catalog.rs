@@ -4402,9 +4402,10 @@ mod tests {
             default_spec_id: metadata.default_partition_spec_id(),
         });
 
-        // The schema change's own requirement, the table uuid, then the two added ones.
+        // The schema change's own requirements, the table uuid, then the two added ones.
         let requirements = json!([
             {"type": "assert-current-schema-id", "current-schema-id": 0},
+            {"type": "assert-last-assigned-field-id", "last-assigned-field-id": 3},
             {"type": "assert-table-uuid", "uuid": "bf289591-dcc0-4234-ad4f-5c3eed811a29"},
             {"type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null},
             {"type": "assert-default-spec-id", "default-spec-id": 0},
