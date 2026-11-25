@@ -2850,3 +2850,115 @@ async fn test_old_spec_whose_source_was_promoted_then_dropped() {
 
     assert!(live_files(&table).await.is_empty());
 }
+
+#[tokio::test]
+async fn test_overwrite_deletes_every_live_data_file_without_a_list() {
+    let (catalog, table, _a, _b, _deletes) = table_after_row_delta().await;
+    let schema = table.metadata().current_schema().clone();
+    let extra = data_file(&table, schema.clone(), &[(5, "e")]).await;
+    let table = append(&catalog, &table, vec![extra]).await;
+    let c = data_file(&table, schema, &[(3, "30")]).await;
+    let tx = Transaction::new(&table);
+
+    let table = tx
+        .overwrite()
+        .delete_all_data_files()
+        .add_data_files([c.clone()])
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+
+    assert_eq!(read(&table).await, rows(&[(3, "30")]));
+    let live = live_files(&table).await;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].0, c.file_path());
+    let head = table.metadata().current_snapshot().unwrap();
+    assert_eq!(head.summary().operation, Operation::Overwrite);
+    let props = &head.summary().additional_properties;
+    assert_eq!(props["deleted-data-files"], "3");
+    assert_eq!(props["removed-delete-files"], "1");
+}
+
+#[tokio::test]
+async fn test_delete_all_refuses_re_adding_a_removed_path() {
+    let (catalog, table) = new_table().await;
+    let schema = table.metadata().current_schema().clone();
+    let b = data_file(&table, schema, &[(2, "b")]).await;
+    let table = append(&catalog, &table, vec![b.clone()]).await;
+    let tx = Transaction::new(&table);
+
+    let err = tx
+        .overwrite()
+        .with_check_duplicate(false)
+        .delete_all_data_files()
+        .add_data_files([b])
+        .apply(tx)
+        .unwrap()
+        .prepare_commit()
+        .await
+        .unwrap_err();
+
+    assert_eq!(err.kind(), ErrorKind::DataInvalid);
+    assert!(err.message().contains("both removed and added"), "{err}");
+}
+
+#[tokio::test]
+async fn test_delete_all_under_an_old_spec_with_two_fields_over_a_dropped_source() {
+    let (catalog, table) = new_table().await;
+    let table = catalog
+        .update_table(
+            TableCommit::builder()
+                .ident(table.identifier().clone())
+                .updates(vec![
+                    TableUpdate::AddSpec {
+                        spec: UnboundPartitionSpec::builder()
+                            .add_partition_field(2, "note", Transform::Identity)
+                            .unwrap()
+                            .add_partition_field(2, "note_bucket", Transform::Bucket(16))
+                            .unwrap()
+                            .build(),
+                    },
+                    TableUpdate::SetDefaultSpec { spec_id: -1 },
+                ])
+                .requirements(vec![])
+                .build(),
+        )
+        .await
+        .unwrap();
+    let spec = table.metadata().default_partition_spec().clone();
+    let mut data = position_delete("memory:///two-field-all.parquet");
+    data.content = DataContentType::Data;
+    data.partition_spec_id = spec.spec_id();
+    data.partition = Struct::from_iter(spec.fields().iter().map(|f| {
+        create_transform_function(&f.transform)
+            .unwrap()
+            .transform_literal(&Datum::string("a"))
+            .unwrap()
+            .map(Literal::from)
+    }));
+    let table = append(&catalog, &table, vec![data]).await;
+    let table = set_default_spec(&catalog, &table, &[]).await;
+    let tx = Transaction::new(&table);
+    let table = tx
+        .update_schema()
+        .delete_column("note")
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+    let tx = Transaction::new(&table);
+
+    let table = tx
+        .overwrite()
+        .delete_all_data_files()
+        .apply(tx)
+        .unwrap()
+        .commit(&catalog)
+        .await
+        .unwrap();
+
+    assert!(live_files(&table).await.is_empty());
+}

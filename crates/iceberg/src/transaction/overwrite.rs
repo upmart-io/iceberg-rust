@@ -40,6 +40,7 @@ use crate::transaction::{ActionCommit, TransactionAction};
 /// Supported for format version 2.
 pub struct OverwriteAction {
     check_duplicate: bool,
+    delete_all: bool,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
     deleted_data_files: Vec<DataFile>,
@@ -49,6 +50,7 @@ impl OverwriteAction {
     pub(crate) fn new() -> Self {
         Self {
             check_duplicate: true,
+            delete_all: false,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
             deleted_data_files: vec![],
@@ -73,6 +75,12 @@ impl OverwriteAction {
         self
     }
 
+    /// Mark every live data file of the base snapshot as deleted, without listing them.
+    pub fn delete_all_data_files(mut self) -> Self {
+        self.delete_all = true;
+        self
+    }
+
     /// Set snapshot summary properties.
     pub fn set_snapshot_properties(mut self, snapshot_properties: HashMap<String, String>) -> Self {
         self.snapshot_properties = snapshot_properties;
@@ -94,12 +102,13 @@ impl TransactionAction for OverwriteAction {
         let added_data_files = dedupe(&self.added_data_files);
         let operation = OverwriteOperation {
             adds: !added_data_files.is_empty(),
-            deletes: !self.deleted_data_files.is_empty(),
+            deletes: self.delete_all || !self.deleted_data_files.is_empty(),
         };
         let changes = plan(table, RowLevelRequest {
             added_data_files: &added_data_files,
             added_delete_files: &[],
             deleted_data_files: &self.deleted_data_files,
+            delete_all: self.delete_all,
             check_duplicate: self.check_duplicate,
             prune_deletes: true,
         })?;

@@ -42,6 +42,8 @@ pub(crate) struct RowLevelRequest<'a> {
     pub(crate) added_data_files: &'a [DataFile],
     pub(crate) added_delete_files: &'a [DataFile],
     pub(crate) deleted_data_files: &'a [DataFile],
+    /// Delete every live data file of the base snapshot.
+    pub(crate) delete_all: bool,
     /// Remove delete files that can no longer apply to a live data file.
     pub(crate) prune_deletes: bool,
     /// Refuse added files that the base snapshot already holds.
@@ -53,6 +55,7 @@ pub(crate) struct RowLevelPlan {
     to_delete: HashSet<String>,
     /// Distinct partitions of the files to delete, by partition spec id.
     to_delete_partitions: HashMap<i32, HashSet<Struct>>,
+    delete_all: bool,
     /// Paths of every added data and delete file.
     added: HashSet<String>,
     added_data_files: Vec<DataFile>,
@@ -436,6 +439,7 @@ pub(crate) fn plan(table: &Table, request: RowLevelRequest<'_>) -> Result<RowLev
     Ok(RowLevelPlan {
         to_delete,
         to_delete_partitions,
+        delete_all: request.delete_all,
         added,
         added_data_files,
         added_delete_files,
@@ -522,6 +526,9 @@ async fn pass_manifest(
             }
         } else if plan.to_delete.contains(path) {
             pass.found.push(path.to_string());
+            removed.insert(path);
+        } else if plan.delete_all {
+            // Paths are recorded only when named, so a full overwrite holds none per file.
             removed.insert(path);
         } else {
             let seq = e.sequence_number().ok_or_else(|| {
@@ -627,6 +634,7 @@ pub(crate) async fn write_row_level_manifests(
         .collect::<Result<_>>()?;
     let read_data = |m: &ManifestFile| {
         check_added
+            || plan.delete_all
             || plan
                 .to_delete_partitions
                 .get(&m.partition_spec_id)

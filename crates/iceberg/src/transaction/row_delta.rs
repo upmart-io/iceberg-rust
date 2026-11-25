@@ -97,6 +97,7 @@ impl TransactionAction for RowDeltaAction {
             added_data_files: &added_data_files,
             added_delete_files: &self.added_delete_files,
             deleted_data_files: &[],
+            delete_all: false,
             check_duplicate: self.check_duplicate,
             prune_deletes: false,
         })?;
