@@ -3326,8 +3326,10 @@ fn double_bits(partition: &Struct) -> u64 {
     }
 }
 
+/// Known limitation: a file older writers wrote under -0.0 may hold 0.0 rows, and a delete
+/// under 0.0 no longer reaches them.
 #[tokio::test]
-async fn test_equality_delete_in_the_other_zero_partition_applies() {
+async fn test_equality_delete_in_the_other_zero_partition_misses_an_older_file() {
     let (catalog, table) = double_partitioned_table().await;
     let data = fanout_files(&table, &[(1, -0.0), (2, 0.0)], false, true).await;
     let deletes = fanout_files(&table, &[(2, 0.0)], true, true).await;
@@ -3346,7 +3348,112 @@ async fn test_equality_delete_in_the_other_zero_partition_applies() {
         .await
         .unwrap();
 
-    assert_eq!(scan_ids(&table).await, vec![1]);
+    assert_eq!(scan_ids(&table).await, vec![1, 2]);
+}
+
+/// An equality delete on `id` of the rows `(id, p)`, written under partition `p`.
+async fn equality_delete_under(table: &Table, rows: &[(i64, f64)], p: f64) -> DataFile {
+    let schema = table.metadata().current_schema().clone();
+    let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
+    let delete_schema =
+        Arc::new(arrow_schema_to_schema(config.projected_arrow_schema_ref()).unwrap());
+    let spec = table.metadata().default_partition_spec().as_ref().clone();
+    let key = PartitionKey::new(
+        spec,
+        schema.clone(),
+        Struct::from_iter([Some(Literal::double(p))]),
+    );
+    let mut writer =
+        EqualityDeleteFileWriterBuilder::new(rolling(table, delete_schema, "eqdel"), config)
+            .build(Some(key))
+            .await
+            .unwrap();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let batch = RecordBatch::try_new(arrow, vec![
+        Arc::new(Int64Array::from_iter_values(rows.iter().map(|(id, _)| *id))) as ArrayRef,
+        Arc::new(arrow_array::Float64Array::from_iter_values(
+            rows.iter().map(|(_, p)| *p),
+        )) as ArrayRef,
+    ])
+    .unwrap();
+    writer.write(batch).await.unwrap();
+    writer.close().await.unwrap().remove(0)
+}
+
+/// The rows of a table `(id long, p double)` as `id` and the bit pattern of `p`.
+async fn scan_id_and_p_bits(table: &Table) -> Vec<(i64, u64)> {
+    let batches: Vec<RecordBatch> = table
+        .scan()
+        .build()
+        .unwrap()
+        .to_arrow()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut out = vec![];
+    for b in batches {
+        let ids = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let ps = b
+            .column(1)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        for i in 0..b.num_rows() {
+            out.push((ids.value(i), ps.value(i).to_bits()));
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn add_deletes(catalog: &impl Catalog, table: &Table, deletes: Vec<DataFile>) -> Table {
+    let tx = Transaction::new(table);
+    tx.row_delta()
+        .add_delete_files(deletes)
+        .apply(tx)
+        .unwrap()
+        .commit(catalog)
+        .await
+        .unwrap()
+}
+
+/// Rows `(7, -0.0)` and `(7, 0.0)` in partitions -0.0 and 0.0, as a writer that keeps the two
+/// zeros apart writes them, then an equality delete of `id` = 7 under -0.0.
+async fn delete_under_negative_zero_of_two_zero_partitions() -> Table {
+    let (catalog, table) = double_partitioned_table().await;
+    let data = vec![
+        one_row_file(&table, 7, -0.0).await,
+        one_row_file(&table, 7, 0.0).await,
+    ];
+    let table = append(&catalog, &table, data).await;
+    let delete = equality_delete_under(&table, &[(7, -0.0)], -0.0).await;
+    add_deletes(&catalog, &table, vec![delete]).await
+}
+
+#[tokio::test]
+async fn test_equality_delete_on_id_stays_in_its_zero_partition() {
+    let table = delete_under_negative_zero_of_two_zero_partitions().await;
+
+    assert_eq!(scan_id_and_p_bits(&table).await, vec![(
+        7,
+        0.0_f64.to_bits()
+    )]);
+}
+
+#[tokio::test]
+async fn test_equality_delete_of_one_zero_row_through_the_writers() {
+    let (catalog, table) = double_partitioned_table().await;
+    let data = fanout_files(&table, &[(7, -0.0), (7, 0.0)], false, false).await;
+    let table = append(&catalog, &table, data).await;
+    let deletes = fanout_files(&table, &[(7, -0.0)], true, false).await;
+    let table = add_deletes(&catalog, &table, deletes).await;
+
+    assert_eq!(scan_id_and_p_bits(&table).await, vec![(
+        7,
+        0.0_f64.to_bits()
+    )]);
 }
 
 // ---------------------------------------------------------------------------

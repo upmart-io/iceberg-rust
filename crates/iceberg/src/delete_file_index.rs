@@ -96,8 +96,7 @@ fn referenced_data_file(data_file: &DataFile) -> Option<String> {
 /// One partition value as delete files are matched by.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum MatchValue {
-    /// A float or double, widened to double, by bit pattern, with both zeros as one value and
-    /// every NaN as one value.
+    /// A float or double, widened to double, by bit pattern, with every NaN as one value.
     Floating(u64),
     Other(Literal),
 }
@@ -106,11 +105,9 @@ enum MatchValue {
 type PartitionMatchKey = Vec<Option<MatchValue>>;
 
 fn floating_bits(value: f64) -> u64 {
+    // As Java's `Float.compare`/`Double.compare`: signed zeros differ, all NaNs are equal.
     if value.is_nan() {
         f64::NAN.to_bits()
-    } else if value == 0.0 {
-        // Writers group -0.0 with 0.0 under one partition value, so its sign is not reliable.
-        0.0_f64.to_bits()
     } else {
         value.to_bits()
     }
@@ -184,8 +181,8 @@ impl DeleteFileIndex {
     /// Gets all the delete files that apply to the specified data file.
     ///
     /// Fails if building the index found a spec violation, such as multiple deletion vectors
-    /// referencing the same data file, or if a matched deletion vector's sequence number
-    /// violates the spec relative to `seq_num`.
+    /// referencing the same data file, or if a matched deletion vector's partition, spec id or
+    /// sequence number violates the spec relative to the data file and `seq_num`.
     pub(crate) async fn get_deletes_for_data_file(
         &self,
         data_file: &DataFile,
@@ -385,6 +382,7 @@ impl PopulatedDeleteFileIndex {
             // A file path belongs to exactly one partition for its lifetime, so an exact path
             // match already implies partition equality; this checks that the manifest agrees,
             // per the spec's explicit partition-equality condition for deletion vectors.
+            // As in Java's validatePartitionMatch, zeros of two signs are different partitions.
             if partition != partition_key(dv_data_file.partition())
                 || data_file.partition_spec_id != dv.partition_spec_id
             {
@@ -1127,6 +1125,48 @@ mod tests {
     }
 
     #[test]
+    fn test_deletion_vector_in_the_other_zero_partition_is_rejected() {
+        let spec_id = 1;
+        let data_file =
+            build_partitioned_data_file(&Struct::from_iter([Some(Literal::double(-0.0))]), spec_id);
+
+        let same_zero = build_deletion_vector(
+            data_file.file_path(),
+            &Struct::from_iter([Some(Literal::float(-0.0_f32))]),
+            spec_id,
+        );
+        let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, &same_zero).into(),
+            partition_spec_id: spec_id,
+        }])
+        .unwrap();
+        let deletes = index
+            .get_deletes_for_data_file(&data_file, Some(0))
+            .unwrap();
+        assert_eq!(deletes.len(), 1);
+        assert_eq!(deletes[0].file_path, same_zero.file_path());
+
+        let other_zero = build_deletion_vector(
+            data_file.file_path(),
+            &Struct::from_iter([Some(Literal::float(0.0_f32))]),
+            spec_id,
+        );
+        let index = PopulatedDeleteFileIndex::new(vec![DeleteFileContext {
+            manifest_entry: build_added_manifest_entry(5, &other_zero).into(),
+            partition_spec_id: spec_id,
+        }])
+        .unwrap();
+        let err = index
+            .get_deletes_for_data_file(&data_file, Some(0))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DataInvalid);
+        assert!(
+            err.message()
+                .contains("does not match the data file's partition")
+        );
+    }
+
+    #[test]
     fn test_deletion_vector_with_mismatched_partition_spec_is_rejected() {
         let partition = Struct::from_iter([Some(Literal::long(100))]);
         let data_file = build_partitioned_data_file(&partition, 1);
@@ -1362,13 +1402,14 @@ mod tests {
     }
 
     #[test]
-    fn test_partition_key_joins_both_zeros_and_widens_promoted_types() {
+    fn test_partition_key_keeps_zero_signs_and_widens_promoted_types() {
         let key = |l: Literal| partition_key(&Struct::from_iter([Some(l)]));
 
-        assert_eq!(key(Literal::float(-0.0_f32)), key(Literal::float(0.0_f32)));
-        assert_eq!(key(Literal::double(-0.0)), key(Literal::double(0.0)));
-        assert_eq!(key(Literal::float(-0.0_f32)), key(Literal::double(0.0)));
+        assert_ne!(key(Literal::float(-0.0_f32)), key(Literal::float(0.0_f32)));
+        assert_ne!(key(Literal::double(-0.0)), key(Literal::double(0.0)));
+        assert_ne!(key(Literal::float(-0.0_f32)), key(Literal::double(0.0)));
         assert_eq!(key(Literal::float(-0.0_f32)), key(Literal::double(-0.0)));
+        assert_eq!(key(Literal::float(0.0_f32)), key(Literal::double(0.0)));
         assert_ne!(
             key(Literal::double(0.0)),
             key(Literal::double(f64::MIN_POSITIVE))
@@ -1383,7 +1424,7 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_partitions_of_either_sign_share_deletes() {
+    fn test_deletes_apply_only_to_the_zero_partition_of_their_sign() {
         let spec_id = 1;
         let index_for = |delete_partition: Literal| {
             let partition = Struct::from_iter([Some(delete_partition)]);
@@ -1413,16 +1454,20 @@ mod tests {
 
         // Under float, under double, and across a float to double promotion.
         let float_plus = index_for(Literal::float(0.0_f32));
-        assert_eq!(matches(&float_plus, Literal::float(-0.0_f32)), 2);
+        assert_eq!(matches(&float_plus, Literal::float(-0.0_f32)), 0);
         assert_eq!(matches(&float_plus, Literal::float(0.0_f32)), 2);
         let double_plus = index_for(Literal::double(0.0));
-        assert_eq!(matches(&double_plus, Literal::double(-0.0)), 2);
+        assert_eq!(matches(&double_plus, Literal::double(-0.0)), 0);
         assert_eq!(matches(&double_plus, Literal::double(0.0)), 2);
-        assert_eq!(matches(&double_plus, Literal::float(-0.0_f32)), 2);
+        assert_eq!(matches(&double_plus, Literal::float(-0.0_f32)), 0);
         assert_eq!(matches(&double_plus, Literal::float(0.0_f32)), 2);
         assert_eq!(matches(&double_plus, Literal::double(1.0)), 0);
         let double_minus = index_for(Literal::double(-0.0));
-        assert_eq!(matches(&double_minus, Literal::float(0.0_f32)), 2);
+        assert_eq!(matches(&double_minus, Literal::float(0.0_f32)), 0);
+        assert_eq!(matches(&double_minus, Literal::float(-0.0_f32)), 2);
+        let nan = index_for(Literal::double(f64::NAN));
+        assert_eq!(matches(&nan, Literal::double(-f64::NAN)), 2);
+        assert_eq!(matches(&nan, Literal::float(f32::NAN)), 2);
     }
 
     #[test]
