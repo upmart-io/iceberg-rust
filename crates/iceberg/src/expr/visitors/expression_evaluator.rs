@@ -38,7 +38,7 @@ fn undecided<'a>(value: &Datum, mut literals: impl Iterator<Item = &'a Datum>) -
     let Some(value) = as_float(value) else {
         return false;
     };
-    // Writers group -0.0 with 0.0 under one partition value, so its sign is not reliable.
+    // Older writers grouped -0.0 with 0.0 under one partition value, so its sign is not reliable.
     literals.any(|literal| {
         as_float(literal)
             .is_some_and(|l| (value == 0.0 && l == 0.0) || (value.is_nan() && l.is_nan()))

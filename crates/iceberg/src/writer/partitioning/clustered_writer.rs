@@ -22,7 +22,7 @@ use std::marker::PhantomData;
 
 use async_trait::async_trait;
 
-use crate::spec::{PartitionKey, Struct};
+use crate::spec::{PartitionGroupKey, PartitionKey};
 use crate::writer::partitioning::PartitioningWriter;
 use crate::writer::{DefaultInput, DefaultOutput, IcebergWriter, IcebergWriterBuilder};
 use crate::{Error, ErrorKind, Result};
@@ -31,6 +31,9 @@ use crate::{Error, ErrorKind, Result};
 ///
 /// This writer expects input data to be sorted by partition key. It maintains only one
 /// active writer at a time, making it memory efficient for sorted data.
+///
+/// Every partition must be contiguous, with -0.0 and 0.0 distinct and all NaNs together, as Java's
+/// `Double.compare` orders them; `f64::total_cmp` splits -NaN from NaN and fails here.
 ///
 /// # Type Parameters
 ///
@@ -45,8 +48,8 @@ where
 {
     inner_builder: B,
     current_writer: Option<B::R>,
-    current_partition: Option<Struct>,
-    closed_partitions: HashSet<Struct>,
+    current_partition: Option<PartitionGroupKey>,
+    closed_partitions: HashSet<PartitionGroupKey>,
     output: Vec<<O as IntoIterator>::Item>,
     _phantom: PhantomData<I>,
 }
@@ -94,34 +97,28 @@ where
     <O as IntoIterator>::Item: Send + Clone,
 {
     async fn write(&mut self, partition_key: PartitionKey, input: I) -> Result<()> {
-        let partition_value = partition_key.data();
-
-        // Check if this partition has been closed already
-        if self.closed_partitions.contains(partition_value) {
-            return Err(Error::new(
-                ErrorKind::Unexpected,
-                format!(
-                    "The input is not sorted! Cannot write to partition that was previously closed: {partition_key:?}"
-                ),
-            ));
-        }
-
-        // Check if we need to switch to a new partition
-        let need_new_writer = match &self.current_partition {
-            Some(current) => current != partition_value,
-            None => true,
-        };
+        let partition = partition_key.data();
+        let need_new_writer = !self
+            .current_partition
+            .as_ref()
+            .is_some_and(|current| current.holds(partition));
 
         if need_new_writer {
+            let partition_value = PartitionGroupKey::new(partition.clone());
+            if self.closed_partitions.contains(&partition_value) {
+                return Err(Error::new(
+                    ErrorKind::Unexpected,
+                    format!(
+                        "The input is not sorted! Cannot write to partition that was previously closed: {partition_key:?}"
+                    ),
+                ));
+            }
+
             self.close_current_writer().await?;
 
             // Create a new writer for the new partition
-            self.current_writer = Some(
-                self.inner_builder
-                    .build(Some(partition_key.clone()))
-                    .await?,
-            );
-            self.current_partition = Some(partition_value.clone());
+            self.current_writer = Some(self.inner_builder.build(Some(partition_key)).await?);
+            self.current_partition = Some(partition_value);
         }
 
         // do write
@@ -153,7 +150,7 @@ mod tests {
 
     use super::*;
     use crate::io::FileIO;
-    use crate::spec::{DataFileFormat, NestedField, PrimitiveType, Type};
+    use crate::spec::{DataFileFormat, NestedField, PrimitiveType, Struct, Type};
     use crate::writer::base_writer::data_file_writer::DataFileWriterBuilder;
     use crate::writer::file_writer::ParquetWriterBuilder;
     use crate::writer::file_writer::location_generator::{

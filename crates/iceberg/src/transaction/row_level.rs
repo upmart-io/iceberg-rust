@@ -26,9 +26,9 @@ use futures::{StreamExt, TryStreamExt, stream};
 use crate::error::Result;
 use crate::spec::{
     DataContentType, DataFile, DataFileFormat, Datum, FieldSummary, FormatVersion, Literal,
-    ManifestContentType, ManifestEntry, ManifestFile, NestedField, NestedFieldRef, PartitionSpec,
-    PrimitiveLiteral, PrimitiveType, Schema, SchemaRef, SnapshotSummaryCollector, Struct,
-    StructType, TableMetadata, Type,
+    ManifestContentType, ManifestEntry, ManifestFile, NestedField, NestedFieldRef,
+    PartitionGroupKey, PartitionSpec, PrimitiveLiteral, PrimitiveType, Schema, SchemaRef,
+    SnapshotSummaryCollector, Struct, StructType, TableMetadata, Type,
 };
 use crate::table::Table;
 use crate::transaction::snapshot::SnapshotProducer;
@@ -54,7 +54,7 @@ pub(crate) struct RowLevelRequest<'a> {
 pub(crate) struct RowLevelPlan {
     to_delete: HashSet<String>,
     /// Distinct partitions of the files to delete, by partition spec id.
-    to_delete_partitions: HashMap<i32, HashSet<Struct>>,
+    to_delete_partitions: HashMap<i32, HashSet<PartitionGroupKey>>,
     delete_all: bool,
     /// Paths of every added data and delete file.
     added: HashSet<String>,
@@ -429,12 +429,12 @@ pub(crate) fn plan(table: &Table, request: RowLevelRequest<'_>) -> Result<RowLev
             "{path} is both deleted and added in one snapshot"
         )));
     }
-    let mut to_delete_partitions: HashMap<i32, HashSet<Struct>> = HashMap::new();
+    let mut to_delete_partitions: HashMap<i32, HashSet<PartitionGroupKey>> = HashMap::new();
     for file in request.deleted_data_files {
         to_delete_partitions
             .entry(file.partition_spec_id)
             .or_default()
-            .insert(file.partition.clone());
+            .insert(PartitionGroupKey::new(file.partition.clone()));
     }
     Ok(RowLevelPlan {
         to_delete,
@@ -643,7 +643,7 @@ pub(crate) async fn write_row_level_manifests(
                     let summaries = decode_summaries(m.partitions.as_deref(), ty);
                     partitions
                         .iter()
-                        .any(|p| may_hold(summaries.as_deref(), p, ty))
+                        .any(|p| may_hold(summaries.as_deref(), p.partition(), ty))
                 })
     };
     let shared = Mutex::new(std::mem::take(collector));

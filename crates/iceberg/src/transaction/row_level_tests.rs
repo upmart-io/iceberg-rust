@@ -3224,9 +3224,13 @@ async fn double_partitioned_table() -> (impl Catalog, Table) {
     table_with(schema, &[(2, "p")]).await
 }
 
-/// `rows` of `(id, p)` split by partition and written through a `FanoutWriter`, as data files
-/// or as equality deletes on `id`.
-async fn fanout_files(table: &Table, rows: &[(i64, f64)], deletes: bool) -> Vec<DataFile> {
+/// `rows` of `(id, p)` written through a `FanoutWriter` as data or as equality deletes on `id`.
+async fn fanout_files(
+    table: &Table,
+    rows: &[(i64, f64)],
+    deletes: bool,
+    merge_zeros: bool,
+) -> Vec<DataFile> {
     let schema = table.metadata().current_schema().clone();
     let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
     let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
@@ -3236,10 +3240,15 @@ async fn fanout_files(table: &Table, rows: &[(i64, f64)], deletes: bool) -> Vec<
         Arc::new(arrow_array::Float64Array::from(ps)) as ArrayRef,
     ])
     .unwrap();
-    let spec = table.metadata().default_partition_spec().clone();
-    let splitter =
-        RecordBatchPartitionSplitter::try_new_with_computed_values(schema.clone(), spec).unwrap();
-    let parts = splitter.split(&batch).unwrap();
+    let parts = if merge_zeros {
+        split_merging_zeros(table, &batch)
+    } else {
+        let spec = table.metadata().default_partition_spec().clone();
+        RecordBatchPartitionSplitter::try_new_with_computed_values(schema.clone(), spec)
+            .unwrap()
+            .split(&batch)
+            .unwrap()
+    };
     if deletes {
         let config = EqualityDeleteWriterConfig::new(vec![1], schema.clone()).unwrap();
         let delete_schema =
@@ -3261,6 +3270,54 @@ async fn fanout_files(table: &Table, rows: &[(i64, f64)], deletes: bool) -> Vec<
     }
 }
 
+/// A batch of `(id, p)` split as older writers did: zeros of both signs under the first one seen.
+fn split_merging_zeros(table: &Table, batch: &RecordBatch) -> Vec<(PartitionKey, RecordBatch)> {
+    let column = batch.column(1);
+    let values: Vec<Literal> = match column.data_type() {
+        arrow_schema::DataType::Float32 => column
+            .as_any()
+            .downcast_ref::<arrow_array::Float32Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .map(|v| Literal::float(*v))
+            .collect(),
+        _ => column
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap()
+            .values()
+            .iter()
+            .map(|v| Literal::double(*v))
+            .collect(),
+    };
+    let mut groups: Vec<(Struct, Vec<bool>)> = vec![];
+    for (row, value) in values.into_iter().enumerate() {
+        let partition = Struct::from_iter([Some(value)]);
+        let group = match groups.iter().position(|(p, _)| *p == partition) {
+            Some(group) => group,
+            None => {
+                groups.push((partition, vec![false; batch.num_rows()]));
+                groups.len() - 1
+            }
+        };
+        groups[group].1[row] = true;
+    }
+    let schema = table.metadata().current_schema().clone();
+    let spec = table.metadata().default_partition_spec().as_ref().clone();
+    groups
+        .into_iter()
+        .map(|(partition, rows)| {
+            let key = PartitionKey::new(spec.clone(), schema.clone(), partition);
+            let rows = arrow_array::BooleanArray::from(rows);
+            (
+                key,
+                arrow_select::filter::filter_record_batch(batch, &rows).unwrap(),
+            )
+        })
+        .collect()
+}
+
 /// The bit pattern of a partition's single double value; `Struct` equality ignores a zero's sign.
 fn double_bits(partition: &Struct) -> u64 {
     match partition.fields() {
@@ -3272,9 +3329,9 @@ fn double_bits(partition: &Struct) -> u64 {
 #[tokio::test]
 async fn test_equality_delete_in_the_other_zero_partition_applies() {
     let (catalog, table) = double_partitioned_table().await;
-    let data = fanout_files(&table, &[(1, -0.0), (2, 0.0)], false).await;
-    let deletes = fanout_files(&table, &[(2, 0.0)], true).await;
-    // The writers put both rows under partition -0.0, the delete under +0.0.
+    let data = fanout_files(&table, &[(1, -0.0), (2, 0.0)], false, true).await;
+    let deletes = fanout_files(&table, &[(2, 0.0)], true, true).await;
+    // Older writers put both rows under partition -0.0, the delete under +0.0.
     assert_eq!(data.len(), 1);
     assert_eq!(double_bits(data[0].partition()), (-0.0_f64).to_bits());
     assert_eq!(double_bits(deletes[0].partition()), 0.0_f64.to_bits());
@@ -3443,8 +3500,8 @@ fn ids(rows: Vec<(i64, String)>) -> Vec<i64> {
     rows.into_iter().map(|(id, _)| id).collect()
 }
 
-/// Rows `(1, column[0])`, `(2, column[1])`, ... in a table partitioned by identity of `p`, of the
-/// column's type, split and written as the crate's partitioning writers do.
+/// Rows `(1, column[0])`, `(2, column[1])`, ... partitioned by identity of `p`, split as older
+/// writers did.
 async fn zeros_through_the_partitioning_writers(column: ArrayRef, clustered: bool) -> Table {
     let narrow = match column.data_type() {
         arrow_schema::DataType::Float32 => PrimitiveType::Float,
@@ -3459,24 +3516,31 @@ async fn zeros_through_the_partitioning_writers(column: ArrayRef, clustered: boo
         column,
     ])
     .unwrap();
-    let spec = table.metadata().default_partition_spec().clone();
-    let splitter =
-        RecordBatchPartitionSplitter::try_new_with_computed_values(schema.clone(), spec).unwrap();
-    let builder = DataFileWriterBuilder::new(rolling(&table, schema, "data"));
-    let files = if clustered {
+    let files = write_parts(&table, split_merging_zeros(&table, &batch), clustered).await;
+    append(&catalog, &table, files).await
+}
+
+/// `parts` written as data files through a `ClusteredWriter` or a `FanoutWriter`.
+async fn write_parts(
+    table: &Table,
+    parts: Vec<(PartitionKey, RecordBatch)>,
+    clustered: bool,
+) -> Vec<DataFile> {
+    let schema = table.metadata().current_schema().clone();
+    let builder = DataFileWriterBuilder::new(rolling(table, schema, "data"));
+    if clustered {
         let mut writer = ClusteredWriter::new(builder);
-        for (key, batch) in splitter.split(&batch).unwrap() {
+        for (key, batch) in parts {
             writer.write(key, batch).await.unwrap();
         }
         writer.close().await.unwrap()
     } else {
         let mut writer = FanoutWriter::new(builder);
-        for (key, batch) in splitter.split(&batch).unwrap() {
+        for (key, batch) in parts {
             writer.write(key, batch).await.unwrap();
         }
         writer.close().await.unwrap()
-    };
-    append(&catalog, &table, files).await
+    }
 }
 
 fn doubles(values: &[f64]) -> ArrayRef {
@@ -3491,6 +3555,80 @@ async fn assert_filtered(table: &Table, cases: Vec<(Predicate, Vec<i64>)>, conte
             ids(filtered_rows(table, filter).await),
             expected,
             "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_writers_keep_zero_partitions_apart() {
+    let values = [-0.0, 0.0, -0.0, f64::NAN, -f64::NAN];
+    for clustered in [false, true] {
+        let (_catalog, table) = table_partitioned_by(PrimitiveType::Double).await;
+        let schema = table.metadata().current_schema().clone();
+        let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+        let batch = RecordBatch::try_new(arrow, vec![
+            Arc::new(Int64Array::from_iter_values(1..=5)) as ArrayRef,
+            doubles(&values),
+        ])
+        .unwrap();
+        let spec = table.metadata().default_partition_spec().clone();
+        let parts = RecordBatchPartitionSplitter::try_new_with_computed_values(schema, spec)
+            .unwrap()
+            .split(&batch)
+            .unwrap();
+        let files = write_parts(&table, parts, clustered).await;
+
+        // One file per zero sign, each holding only rows of its sign; one file for every NaN.
+        let mut counts: Vec<(u64, u64)> = files
+            .iter()
+            .map(|f| (double_bits(f.partition()), f.record_count()))
+            .collect();
+        counts.sort();
+        let mut expected = vec![
+            (0.0_f64.to_bits(), 1),
+            ((-0.0_f64).to_bits(), 2),
+            (f64::NAN.to_bits(), 2),
+        ];
+        expected.sort();
+        assert_eq!(counts, expected, "clustered {clustered}");
+    }
+}
+
+#[tokio::test]
+async fn test_clustered_writer_refuses_a_reopened_zero_or_nan_partition() {
+    let (_catalog, table) = table_partitioned_by(PrimitiveType::Double).await;
+    let schema = table.metadata().current_schema().clone();
+    let arrow = Arc::new(schema_to_arrow_schema(&schema).unwrap());
+    let spec = table.metadata().default_partition_spec().as_ref().clone();
+    // The second sequence is the order `f64::total_cmp` gives: -NaN first, NaN last.
+    for values in [[-0.0, 0.0, -0.0], [-f64::NAN, 1.0, f64::NAN]] {
+        let mut writer = ClusteredWriter::new(DataFileWriterBuilder::new(rolling(
+            &table,
+            schema.clone(),
+            "data",
+        )));
+        let mut results = vec![];
+        for (id, p) in (1..).zip(values) {
+            let key = PartitionKey::new(
+                spec.clone(),
+                schema.clone(),
+                Struct::from_iter([Some(Literal::double(p))]),
+            );
+            let batch = RecordBatch::try_new(arrow.clone(), vec![
+                Arc::new(Int64Array::from(vec![id])) as ArrayRef,
+                doubles(&[p]),
+            ])
+            .unwrap();
+            results.push(writer.write(key, batch).await.map_err(|e| e.to_string()));
+        }
+
+        assert!(results[0].is_ok() && results[1].is_ok(), "{values:?}");
+        assert!(
+            results[2]
+                .as_ref()
+                .unwrap_err()
+                .contains("previously closed"),
+            "{values:?}"
         );
     }
 }

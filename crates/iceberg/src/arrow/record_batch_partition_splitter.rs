@@ -23,7 +23,9 @@ use arrow_select::filter::filter_record_batch;
 
 use super::arrow_struct_to_literal;
 use super::partition_value_calculator::PartitionValueCalculator;
-use crate::spec::{Literal, PartitionKey, PartitionSpecRef, SchemaRef, StructType};
+use crate::spec::{
+    Literal, PartitionGroupKey, PartitionKey, PartitionSpecRef, SchemaRef, StructType,
+};
 use crate::{Error, ErrorKind, Result};
 
 /// Column name for the projected partition values struct
@@ -179,10 +181,13 @@ impl RecordBatchPartitionSplitter {
         // Group the batch by row value.
         let mut group_ids = HashMap::new();
         partition_structs
-            .iter()
+            .into_iter()
             .enumerate()
             .for_each(|(row_id, row)| {
-                group_ids.entry(row.clone()).or_insert(vec![]).push(row_id);
+                group_ids
+                    .entry(PartitionGroupKey::new(row))
+                    .or_insert(vec![])
+                    .push(row_id);
             });
 
         // Partition the batch with same partition partition_values
@@ -201,7 +206,7 @@ impl RecordBatchPartitionSplitter {
             let partition_key = PartitionKey::new(
                 self.partition_spec.as_ref().clone(),
                 self.schema.clone(),
-                row,
+                row.into_partition(),
             );
 
             // filter the RecordBatch

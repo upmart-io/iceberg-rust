@@ -37,3 +37,4 @@ pub use map::Map;
 pub use primitive::PrimitiveLiteral;
 pub(crate) use serde::_serde::RawLiteral;
 pub use struct_value::Struct;
+pub(crate) use struct_value::{AsPartitionGroupKey, PartitionGroupKey};
