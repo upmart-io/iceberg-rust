@@ -25,9 +25,9 @@ use uuid::Uuid;
 
 use crate::error::Result;
 use crate::spec::{
-    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestContentType, ManifestEntry,
-    ManifestFile, ManifestListWriter, ManifestWriter, ManifestWriterBuilder, Operation,
-    PartitionSpec, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
+    DataFile, DataFileFormat, EMPTY_SNAPSHOT_ID, FormatVersion, MAIN_BRANCH, ManifestContentType,
+    ManifestEntry, ManifestFile, ManifestListWriter, ManifestWriter, ManifestWriterBuilder,
+    Operation, PartitionSpec, SchemaRef, Snapshot, SnapshotReference, SnapshotRetention,
     SnapshotSummaryCollector, Struct, StructType, Summary, TableProperties,
     update_snapshot_summaries,
 };
@@ -118,6 +118,7 @@ pub(crate) struct SnapshotProducer<'a> {
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
     row_level: Option<RowLevelPlan>,
+    stage_only: bool,
     // A counter used to generate unique manifest file names.
     // It starts from 0 and increments for each new manifest file.
     manifest_counter: AtomicU64,
@@ -137,6 +138,7 @@ impl<'a> SnapshotProducer<'a> {
             snapshot_properties,
             added_data_files,
             row_level: None,
+            stage_only: false,
             manifest_counter: AtomicU64::new(0),
         }
     }
@@ -144,6 +146,30 @@ impl<'a> SnapshotProducer<'a> {
     /// Makes this a row-level snapshot that removes and adds files as `plan` says.
     pub(crate) fn with_row_level(mut self, plan: RowLevelPlan) -> Self {
         self.row_level = Some(plan);
+        self
+    }
+
+    /// Uses `snapshot_id` for the new snapshot instead of a generated one.
+    pub(crate) fn with_snapshot_id(mut self, snapshot_id: i64) -> Result<Self> {
+        if snapshot_id == EMPTY_SNAPSHOT_ID {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!("Cannot add snapshot {snapshot_id}: metadata reads it as no snapshot"),
+            ));
+        }
+        if self.table.metadata().snapshot_by_id(snapshot_id).is_some() {
+            return Err(Error::new(
+                ErrorKind::DataInvalid,
+                format!("Cannot add snapshot {snapshot_id}: the table already has it"),
+            ));
+        }
+        self.snapshot_id = snapshot_id;
+        Ok(self)
+    }
+
+    /// Adds the snapshot without setting any ref.
+    pub(crate) fn stage_only(mut self) -> Self {
+        self.stage_only = true;
         self
     }
 
@@ -585,29 +611,27 @@ impl<'a> SnapshotProducer<'a> {
             })
             .unwrap_or_default();
 
-        let updates = [encryption_key_updates, vec![
-            TableUpdate::AddSnapshot {
-                snapshot: new_snapshot,
-            },
-            TableUpdate::SetSnapshotRef {
+        let mut updates = encryption_key_updates;
+        updates.push(TableUpdate::AddSnapshot {
+            snapshot: new_snapshot,
+        });
+        let mut requirements = vec![TableRequirement::UuidMatch {
+            uuid: self.table.metadata().uuid(),
+        }];
+        // A staged snapshot moves no ref, so it pins none.
+        if !self.stage_only {
+            updates.push(TableUpdate::SetSnapshotRef {
                 ref_name: MAIN_BRANCH.to_string(),
                 reference: SnapshotReference::new(
                     self.snapshot_id,
                     SnapshotRetention::branch(None, None, None),
                 ),
-            },
-        ]]
-        .concat();
-
-        let requirements = vec![
-            TableRequirement::UuidMatch {
-                uuid: self.table.metadata().uuid(),
-            },
-            TableRequirement::RefSnapshotIdMatch {
+            });
+            requirements.push(TableRequirement::RefSnapshotIdMatch {
                 r#ref: MAIN_BRANCH.to_string(),
                 snapshot_id: self.table.metadata().current_snapshot_id(),
-            },
-        ];
+            });
+        }
 
         Ok(ActionCommit::new(updates, requirements))
     }

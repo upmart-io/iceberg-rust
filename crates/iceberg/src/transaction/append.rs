@@ -34,6 +34,8 @@ pub struct FastAppendAction {
     check_duplicate: bool,
     // below are properties used to create SnapshotProducer when commit
     commit_uuid: Option<Uuid>,
+    snapshot_id: Option<i64>,
+    stage_only: bool,
     snapshot_properties: HashMap<String, String>,
     added_data_files: Vec<DataFile>,
 }
@@ -43,6 +45,8 @@ impl FastAppendAction {
         Self {
             check_duplicate: true,
             commit_uuid: None,
+            snapshot_id: None,
+            stage_only: false,
             snapshot_properties: HashMap::default(),
             added_data_files: vec![],
         }
@@ -63,6 +67,30 @@ impl FastAppendAction {
     /// Set commit UUID for the snapshot.
     pub fn set_commit_uuid(mut self, commit_uuid: Uuid) -> Self {
         self.commit_uuid = Some(commit_uuid);
+        self
+    }
+
+    /// Set the id of the new snapshot, so that another action of the transaction can name it.
+    ///
+    /// The commit fails if the table already has a snapshot with this id, or if the id is -1,
+    /// which table metadata reads as "no snapshot".
+    pub fn set_snapshot_id(mut self, snapshot_id: i64) -> Self {
+        self.snapshot_id = Some(snapshot_id);
+        self
+    }
+
+    /// Add the snapshot without moving `main`, as Java's `SnapshotUpdate.stageOnly`.
+    ///
+    /// The snapshot's parent and existing manifests are still those of `main`. A snapshot that
+    /// adds no data files needs snapshot properties. The commit asserts only the table uuid; point
+    /// a tag at the snapshot with [`ManageSnapshotsAction`](crate::transaction::ManageSnapshotsAction).
+    ///
+    /// Requirements fence a writer only through
+    /// [`Transaction::prepare_commit`](crate::transaction::Transaction::prepare_commit);
+    /// [`Transaction::commit`](crate::transaction::Transaction::commit) reloads the table and
+    /// re-applies the action on a stale base, as Java's transaction retry does.
+    pub fn stage_only(mut self) -> Self {
+        self.stage_only = true;
         self
     }
 
@@ -88,12 +116,18 @@ impl FastAppendAction {
 #[async_trait]
 impl TransactionAction for FastAppendAction {
     async fn commit(self: Arc<Self>, table: &Table) -> Result<ActionCommit> {
-        let snapshot_producer = SnapshotProducer::new(
+        let mut snapshot_producer = SnapshotProducer::new(
             table,
             self.commit_uuid.unwrap_or_else(Uuid::now_v7),
             self.snapshot_properties.clone(),
             self.dedupe_added_files(),
         );
+        if let Some(snapshot_id) = self.snapshot_id {
+            snapshot_producer = snapshot_producer.with_snapshot_id(snapshot_id)?;
+        }
+        if self.stage_only {
+            snapshot_producer = snapshot_producer.stage_only();
+        }
 
         // validate added files
         snapshot_producer.validate_added_data_files()?;
