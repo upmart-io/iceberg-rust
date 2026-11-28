@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock};
 use async_trait::async_trait;
 use iceberg::encryption::kms::{KeyManagementClient, KmsClientFactory};
 use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
+use iceberg::spec::{FormatVersion, TableProperties};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
@@ -742,6 +743,11 @@ impl RestSessionCatalog {
     /// [`Transaction::prepare_create_commit`](iceberg::transaction::Transaction::prepare_create_commit)
     /// with [`SessionCatalog::update_table`] to create the table together with those changes, as
     /// Java's `RESTSessionCatalog` create transaction does.
+    ///
+    /// A format version other than 2 is sent as the `format-version` property. Version 2, the
+    /// default of [`TableCreation::format_version`], sends nothing, so the catalog's default
+    /// applies; to force version 2 on a catalog whose default differs, set the
+    /// `format-version` property. A property that contradicts another typed version is refused.
     pub async fn stage_create_table(
         &self,
         _context: &SessionContext,
@@ -751,12 +757,37 @@ impl RestSessionCatalog {
         self.post_create_table(namespace, creation, true).await
     }
 
+    // The request has no version field; the catalog reads the format-version property.
+    fn create_properties(
+        mut properties: HashMap<String, String>,
+        format_version: FormatVersion,
+    ) -> Result<HashMap<String, String>> {
+        let key = TableProperties::PROPERTY_FORMAT_VERSION;
+        let typed = (format_version as u8).to_string();
+        match properties.get(key) {
+            // Version 2 is the default of TableCreation, so it leaves the catalog's default.
+            _ if format_version == FormatVersion::V2 => {}
+            None => {
+                properties.insert(key.to_string(), typed);
+            }
+            Some(explicit) if *explicit == typed => {}
+            Some(explicit) => {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    format!("Format version {typed} conflicts with property {key}={explicit}"),
+                ));
+            }
+        }
+        Ok(properties)
+    }
+
     async fn post_create_table(
         &self,
         namespace: &NamespaceIdent,
         creation: TableCreation,
         stage: bool,
     ) -> Result<Table> {
+        let properties = Self::create_properties(creation.properties, creation.format_version)?;
         let client = self.client().await?;
 
         let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
@@ -772,7 +803,7 @@ impl RestSessionCatalog {
                     partition_spec: creation.partition_spec,
                     write_order: creation.sort_order,
                     stage_create: Some(stage),
-                    properties: creation.properties,
+                    properties,
                 }),
         )?;
 
@@ -1239,6 +1270,11 @@ impl SessionCatalog for RestSessionCatalog {
     /// are present in both the response from the REST server and the
     /// config provided when creating this `RestSessionCatalog` instance, then
     /// the value provided locally to the `RestSessionCatalog` will take precedence.
+    ///
+    /// A format version other than 2 is sent as the `format-version` property. Version 2, the
+    /// default of [`TableCreation::format_version`], sends nothing, so the catalog's default
+    /// applies; to force version 2 on a catalog whose default differs, set the
+    /// `format-version` property. A property that contradicts another typed version is refused.
     async fn create_table(
         &self,
         _context: &SessionContext,
@@ -4509,6 +4545,130 @@ mod tests {
 
     fn remove_local(location: &str) {
         std::fs::remove_dir_all(location.trim_start_matches("file://")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_create_sends_a_format_version_other_than_2_as_a_create_property() {
+        // Typed version, explicit property, and the property sent (None: no property).
+        let cases = [
+            (Some(FormatVersion::V3), None, Some("3")),
+            (Some(FormatVersion::V1), None, Some("1")),
+            (None, None, None),
+            (Some(FormatVersion::V2), None, None),
+            (Some(FormatVersion::V2), Some("2"), Some("2")),
+            (None, Some("3"), Some("3")),
+            (Some(FormatVersion::V2), Some("3"), Some("3")),
+            (Some(FormatVersion::V3), Some("3"), Some("3")),
+        ];
+        for stage in [false, true] {
+            for (version, property, sent) in cases {
+                let mut server = Server::new_async().await;
+                create_config_mock(&mut server).await;
+                let location = format!("file://{}/unused", std::env::temp_dir().display());
+                let response = if stage {
+                    json!({"metadata": staged_metadata(&location)}).to_string()
+                } else {
+                    std::fs::read_to_string(format!(
+                        "{}/testdata/create_table_response.json",
+                        env!("CARGO_MANIFEST_DIR")
+                    ))
+                    .unwrap()
+                };
+                let create_mock = server
+                    .mock("POST", "/v1/namespaces/ns1/tables")
+                    .match_request(move |request| {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(request.body().unwrap()).unwrap();
+                        body["stage-create"] == stage
+                            && body["properties"]["owner"] == "x"
+                            && body["properties"].get("format-version")
+                                == sent.map(|v| json!(v)).as_ref()
+                    })
+                    .with_status(200)
+                    .with_body(response)
+                    .create_async()
+                    .await;
+                let result = create(&server, stage, version, property).await;
+                result.unwrap();
+                create_mock.assert_async().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_refuses_a_format_version_that_contradicts_the_property() {
+        for stage in [false, true] {
+            let mut server = Server::new_async().await;
+            let get = server
+                .mock("GET", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+            let post = server
+                .mock("POST", mockito::Matcher::Any)
+                .expect(0)
+                .create_async()
+                .await;
+
+            let err = create(&server, stage, Some(FormatVersion::V3), Some("1"))
+                .await
+                .unwrap_err();
+
+            assert_eq!(err.kind(), ErrorKind::DataInvalid);
+            assert_eq!(
+                err.message(),
+                "Format version 3 conflicts with property format-version=1"
+            );
+            get.assert_async().await;
+            post.assert_async().await;
+        }
+    }
+
+    /// Creates or stages `ns1.test1` with an `owner` property, the typed version if given and
+    /// the `format-version` property if given.
+    async fn create(
+        server: &ServerGuard,
+        stage: bool,
+        version: Option<FormatVersion>,
+        property: Option<&str>,
+    ) -> Result<Table> {
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogConfig::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        );
+        let mut properties = HashMap::from([("owner".to_string(), "x".to_string())]);
+        if let Some(p) = property {
+            properties.insert("format-version".to_string(), p.to_string());
+        }
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .unwrap();
+        let creation = match version {
+            Some(v) => TableCreation::builder()
+                .name("test1".to_string())
+                .schema(schema)
+                .properties(properties)
+                .format_version(v)
+                .build(),
+            None => TableCreation::builder()
+                .name("test1".to_string())
+                .schema(schema)
+                .properties(properties)
+                .build(),
+        };
+        let ns = NamespaceIdent::new("ns1".to_string());
+        if stage {
+            catalog.stage_create_table(&ns, creation).await
+        } else {
+            catalog.create_table(&ns, creation).await
+        }
     }
 
     #[tokio::test]
