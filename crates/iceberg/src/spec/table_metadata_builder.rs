@@ -484,6 +484,8 @@ impl TableMetadataBuilder {
     /// Remove snapshots by its ids from the table metadata.
     /// Does nothing if a snapshot id is not present.
     /// Keeps as changes only the snapshots that were actually removed.
+    /// Also removes the statistics and partition statistics of removed snapshots, and every ref
+    /// that names one of them.
     pub fn remove_snapshots(mut self, snapshot_ids: &[i64]) -> Self {
         let mut removed_snapshots = Vec::with_capacity(snapshot_ids.len());
 
@@ -498,8 +500,14 @@ impl TableMetadataBuilder {
 
         if !removed_snapshots.is_empty() {
             self.changes.push(TableUpdate::RemoveSnapshots {
-                snapshot_ids: removed_snapshots,
+                snapshot_ids: removed_snapshots.clone(),
             });
+        }
+        // Statistics of a removed snapshot describe nothing, as Java's builder removes them.
+        for snapshot_id in removed_snapshots {
+            self = self
+                .remove_statistics(snapshot_id)
+                .remove_partition_statistics(snapshot_id);
         }
 
         // Remove refs that are no longer valid
@@ -2692,6 +2700,54 @@ mod tests {
             .unwrap();
         assert_eq!(build_result.metadata.partition_statistics.len(), 0);
         assert_eq!(build_result.changes.len(), 0);
+    }
+
+    #[test]
+    fn test_remove_snapshots_drops_their_statistics() {
+        let file = File::open(format!(
+            "{}/testdata/table_metadata/TableMetadataV2Valid.json",
+            env!("CARGO_MANIFEST_DIR"),
+        ))
+        .unwrap();
+        let metadata: TableMetadata = serde_json::from_reader(BufReader::new(file)).unwrap();
+        // Not the current snapshot, so no ref goes with it.
+        let snapshot_id = 3051729675574597004;
+        let statistics = StatisticsFile {
+            snapshot_id,
+            statistics_path: "s3://a/b/stats.puffin".to_string(),
+            file_size_in_bytes: 413,
+            file_footer_size_in_bytes: 42,
+            key_metadata: None,
+            blob_metadata: vec![],
+        };
+        let partition_statistics = PartitionStatisticsFile {
+            snapshot_id,
+            statistics_path: "s3://a/b/partition-stats.parquet".to_string(),
+            file_size_in_bytes: 43,
+        };
+        let metadata = metadata
+            .into_builder(None)
+            .set_statistics(statistics)
+            .set_partition_statistics(partition_statistics)
+            .build()
+            .unwrap()
+            .metadata;
+
+        let build_result = metadata
+            .into_builder(None)
+            .remove_snapshots(&[snapshot_id])
+            .build()
+            .unwrap();
+
+        assert!(build_result.metadata.statistics.is_empty());
+        assert!(build_result.metadata.partition_statistics.is_empty());
+        assert_eq!(build_result.changes, vec![
+            TableUpdate::RemoveSnapshots {
+                snapshot_ids: vec![snapshot_id]
+            },
+            TableUpdate::RemoveStatistics { snapshot_id },
+            TableUpdate::RemovePartitionStatistics { snapshot_id },
+        ]);
     }
 
     #[test]
