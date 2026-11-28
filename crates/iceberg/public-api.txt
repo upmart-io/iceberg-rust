@@ -3280,6 +3280,7 @@ pub fn iceberg::transaction::Transaction::manage_snapshots(&self) -> iceberg::tr
 pub fn iceberg::transaction::Transaction::new(table: &iceberg::table::Table) -> Self
 pub fn iceberg::transaction::Transaction::overwrite(&self) -> iceberg::transaction::OverwriteAction
 pub async fn iceberg::transaction::Transaction::prepare_commit(self) -> iceberg::Result<iceberg::TableCommit>
+pub async fn iceberg::transaction::Transaction::prepare_create_commit(self) -> iceberg::Result<iceberg::TableCommit>
 pub fn iceberg::transaction::Transaction::replace_sort_order(&self) -> iceberg::transaction::ReplaceSortOrderAction
 pub fn iceberg::transaction::Transaction::row_delta(&self) -> iceberg::transaction::RowDeltaAction
 pub fn iceberg::transaction::Transaction::update_location(&self) -> iceberg::transaction::UpdateLocationAction

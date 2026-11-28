@@ -29,7 +29,7 @@ use iceberg::io::{FileIO, FileIOBuilder, StorageFactory};
 use iceberg::table::Table;
 use iceberg::{
     Catalog, CatalogBuilder, Error, ErrorKind, Namespace, NamespaceIdent, Result, Runtime,
-    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent,
+    SessionCatalog, SessionContext, TableCommit, TableCreation, TableIdent, TableRequirement,
 };
 use itertools::Itertools;
 use reqwest::header::{
@@ -574,6 +574,17 @@ impl RestCatalog {
         }
     }
 
+    /// Stages a create; see [`RestSessionCatalog::stage_create_table`].
+    pub async fn stage_create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> Result<Table> {
+        self.inner
+            .stage_create_table(&self.session_context, namespace, creation)
+            .await
+    }
+
     #[cfg(test)]
     async fn client(&self) -> Result<&RestClient> {
         self.inner.client().await
@@ -722,6 +733,107 @@ impl RestSessionCatalog {
             storage_factory,
             runtime,
             kms_client,
+        }
+    }
+
+    /// Stages a create: the catalog returns the metadata of a table it has not created yet.
+    ///
+    /// The returned table has no metadata location. Build a transaction on it and send
+    /// [`Transaction::prepare_create_commit`](iceberg::transaction::Transaction::prepare_create_commit)
+    /// with [`SessionCatalog::update_table`] to create the table together with those changes, as
+    /// Java's `RESTSessionCatalog` create transaction does.
+    pub async fn stage_create_table(
+        &self,
+        _context: &SessionContext,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+    ) -> Result<Table> {
+        self.post_create_table(namespace, creation, true).await
+    }
+
+    async fn post_create_table(
+        &self,
+        namespace: &NamespaceIdent,
+        creation: TableCreation,
+        stage: bool,
+    ) -> Result<Table> {
+        let client = self.client().await?;
+
+        let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
+
+        let request = HttpRequest::build(
+            client
+                .http_client
+                .request(Method::POST, client.config.tables_endpoint(namespace))
+                .json(&CreateTableRequest {
+                    name: creation.name,
+                    location: creation.location,
+                    schema: creation.schema,
+                    partition_spec: creation.partition_spec,
+                    write_order: creation.sort_order,
+                    stage_create: Some(stage),
+                    properties: creation.properties,
+                }),
+        )?;
+
+        let http_response = client.query_catalog(request).await?;
+
+        let response = match http_response.status() {
+            StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
+            StatusCode::NOT_FOUND => {
+                return Err(Error::new(
+                    ErrorKind::NamespaceNotFound,
+                    "Tried to create a table under a namespace that does not exist",
+                ));
+            }
+            StatusCode::CONFLICT => {
+                return Err(Error::new(
+                    ErrorKind::TableAlreadyExists,
+                    "The table already exists",
+                ));
+            }
+            _ => {
+                return Err(deserialize_unexpected_catalog_error(
+                    http_response,
+                    client.http_client.disable_header_redaction(),
+                ));
+            }
+        };
+
+        // A staged table has no metadata file yet.
+        let location = match (&response.metadata_location, stage) {
+            (Some(metadata_location), _) => metadata_location.clone(),
+            (None, true) => response.metadata.location().to_string(),
+            (None, false) => {
+                return Err(Error::new(
+                    ErrorKind::DataInvalid,
+                    "Metadata location missing in `create_table` response!",
+                ));
+            }
+        };
+
+        let config = response
+            .config
+            .into_iter()
+            .chain(self.user_config.props.clone())
+            .collect();
+
+        let file_io = self.load_file_io(Some(&location), Some(config)).await?;
+
+        let mut table_builder = Table::builder()
+            .identifier(table_ident.clone())
+            .file_io(file_io)
+            .metadata(response.metadata)
+            .runtime(self.runtime.clone());
+        if let Some(kms_client) = self.kms_client.clone() {
+            table_builder = table_builder.kms_client(kms_client);
+        }
+
+        match response.metadata_location {
+            Some(metadata_location) if !stage => {
+                table_builder.metadata_location(metadata_location).build()
+            }
+            _ => table_builder.build(),
         }
     }
 
@@ -1133,78 +1245,7 @@ impl SessionCatalog for RestSessionCatalog {
         namespace: &NamespaceIdent,
         creation: TableCreation,
     ) -> Result<Table> {
-        let client = self.client().await?;
-
-        let table_ident = TableIdent::new(namespace.clone(), creation.name.clone());
-
-        let request = HttpRequest::build(
-            client
-                .http_client
-                .request(Method::POST, client.config.tables_endpoint(namespace))
-                .json(&CreateTableRequest {
-                    name: creation.name,
-                    location: creation.location,
-                    schema: creation.schema,
-                    partition_spec: creation.partition_spec,
-                    write_order: creation.sort_order,
-                    stage_create: Some(false),
-                    properties: creation.properties,
-                }),
-        )?;
-
-        let http_response = client.query_catalog(request).await?;
-
-        let response = match http_response.status() {
-            StatusCode::OK => deserialize_catalog_response::<LoadTableResult>(http_response)?,
-            StatusCode::NOT_FOUND => {
-                return Err(Error::new(
-                    ErrorKind::NamespaceNotFound,
-                    "Tried to create a table under a namespace that does not exist",
-                ));
-            }
-            StatusCode::CONFLICT => {
-                return Err(Error::new(
-                    ErrorKind::TableAlreadyExists,
-                    "The table already exists",
-                ));
-            }
-            _ => {
-                return Err(deserialize_unexpected_catalog_error(
-                    http_response,
-                    client.http_client.disable_header_redaction(),
-                ));
-            }
-        };
-
-        let metadata_location = response.metadata_location.as_ref().ok_or(Error::new(
-            ErrorKind::DataInvalid,
-            "Metadata location missing in `create_table` response!",
-        ))?;
-
-        let config = response
-            .config
-            .into_iter()
-            .chain(self.user_config.props.clone())
-            .collect();
-
-        let file_io = self
-            .load_file_io(Some(metadata_location), Some(config))
-            .await?;
-
-        let mut table_builder = Table::builder()
-            .identifier(table_ident.clone())
-            .file_io(file_io)
-            .metadata(response.metadata)
-            .runtime(self.runtime.clone());
-        if let Some(kms_client) = self.kms_client.clone() {
-            table_builder = table_builder.kms_client(kms_client);
-        }
-
-        if let Some(metadata_location) = response.metadata_location {
-            table_builder.metadata_location(metadata_location).build()
-        } else {
-            table_builder.build()
-        }
+        self.post_create_table(namespace, creation, false).await
     }
 
     /// Load table from the catalog.
@@ -1411,6 +1452,10 @@ impl SessionCatalog for RestSessionCatalog {
         mut commit: TableCommit,
     ) -> Result<Table> {
         let client = self.client().await?;
+        let is_create = commit
+            .requirements()
+            .iter()
+            .any(|r| matches!(r, TableRequirement::NotExist));
 
         let request = HttpRequest::build(
             client
@@ -1430,6 +1475,23 @@ impl SessionCatalog for RestSessionCatalog {
 
         let response: CommitTableResponse = match http_response.status() {
             StatusCode::OK => deserialize_catalog_response(http_response)?,
+            // As Java's createTableErrorHandler maps a create commit's refusals.
+            status @ (StatusCode::NOT_FOUND | StatusCode::CONFLICT) if is_create => {
+                let mut err = if status == StatusCode::NOT_FOUND {
+                    Error::new(
+                        ErrorKind::NamespaceNotFound,
+                        "Tried to create a table under a namespace that does not exist",
+                    )
+                } else {
+                    Error::new(ErrorKind::TableAlreadyExists, "The table already exists")
+                };
+                if let Ok(resp) = serde_json::from_slice::<ErrorResponse>(http_response.body()) {
+                    err = err
+                        .with_context("message", resp.error.message)
+                        .with_context("type", resp.error.r#type);
+                }
+                return Err(err);
+            }
             StatusCode::NOT_FOUND => {
                 return Err(Error::new(
                     ErrorKind::TableNotFound,
@@ -1678,9 +1740,9 @@ mod tests {
     use iceberg::TableRequirement;
     use iceberg::io::LocalFsStorageFactory;
     use iceberg::spec::{
-        FormatVersion, NestedField, NullOrder, Operation, PrimitiveType, Schema, Snapshot,
-        SnapshotLog, SortDirection, SortField, SortOrder, Summary, Transform, Type,
-        UnboundPartitionField, UnboundPartitionSpec,
+        DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, NestedField, NullOrder,
+        Operation, PrimitiveType, Schema, Snapshot, SnapshotLog, SortDirection, SortField,
+        SortOrder, Struct, Summary, Transform, Type, UnboundPartitionField, UnboundPartitionSpec,
     };
     use iceberg::test_utils::test_runtime;
     use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
@@ -4347,6 +4409,197 @@ mod tests {
         config_mock.assert_async().await;
         update_table_mock.assert_async().await;
         load_table_mock.assert_async().await;
+    }
+
+    const STAGED_UUID: &str = "9c12d441-03fe-4693-9a96-a0705ddf69c1";
+
+    fn staged_metadata(location: &str) -> serde_json::Value {
+        json!({
+            "format-version": 2,
+            "table-uuid": STAGED_UUID,
+            "location": location,
+            "last-sequence-number": 0,
+            "last-updated-ms": 1602638573590i64,
+            "last-column-id": 2,
+            "current-schema-id": 0,
+            "schemas": [{"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "note", "required": false, "type": "string"}]}],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {"owner": "upmart"},
+            "refs": {},
+            "snapshots": []
+        })
+    }
+
+    /// Stages `ns1.test1` at a fresh local location and prepares its create commit with one
+    /// appended data file; returns the catalog, the location and the commit.
+    async fn staged_create_commit(server: &mut ServerGuard) -> (RestCatalog, String, TableCommit) {
+        let location = format!(
+            "file://{}/staged-{}",
+            std::env::temp_dir().display(),
+            uuid::Uuid::new_v4()
+        );
+        server
+            .mock("POST", "/v1/namespaces/ns1/tables")
+            .match_body(mockito::Matcher::PartialJson(
+                json!({"name": "test1", "stage-create": true}),
+            ))
+            .with_status(200)
+            .with_body(json!({"metadata": staged_metadata(&location)}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        server
+            .mock("GET", "/v1/namespaces/ns1/tables/test1")
+            .expect(0)
+            .create_async()
+            .await;
+        let catalog = RestCatalog::new(
+            SessionContext::empty(),
+            RestCatalogConfig::builder().uri(server.url()).build(),
+            None,
+            Some(Arc::new(LocalFsStorageFactory)),
+            Runtime::current(),
+            None,
+        );
+        let creation = TableCreation::builder()
+            .name("test1".to_string())
+            .schema(
+                Schema::builder()
+                    .with_fields(vec![
+                        NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+                        NestedField::optional(2, "note", Type::Primitive(PrimitiveType::String))
+                            .into(),
+                    ])
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+        let table = catalog
+            .stage_create_table(&NamespaceIdent::new("ns1".to_string()), creation)
+            .await
+            .unwrap();
+        assert_eq!(table.metadata_location(), None);
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path(format!("{location}/data/first.parquet"))
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(0)
+            .partition(Struct::empty())
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let commit = tx
+            .fast_append()
+            .add_data_files([file])
+            .apply(tx)
+            .unwrap()
+            .prepare_create_commit()
+            .await
+            .unwrap();
+        (catalog, location, commit)
+    }
+
+    fn remove_local(location: &str) {
+        std::fs::remove_dir_all(location.trim_start_matches("file://")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_staged_create_completed_with_the_first_snapshot() {
+        let mut server = Server::new_async().await;
+        let config_mock = create_config_mock(&mut server).await;
+        let (catalog, location, commit) = staged_create_commit(&mut server).await;
+        let expected_create = json!([
+            {"action": "assign-uuid", "uuid": STAGED_UUID},
+            {"action": "upgrade-format-version", "format-version": 2},
+            {"action": "add-schema", "schema": {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "long"},
+                {"id": 2, "name": "note", "required": false, "type": "string"}]}},
+            {"action": "set-current-schema", "schema-id": -1},
+            {"action": "add-spec", "spec": {"spec-id": 0, "fields": []}},
+            {"action": "set-default-spec", "spec-id": -1},
+            {"action": "add-sort-order", "sort-order": {"order-id": 0, "fields": []}},
+            {"action": "set-default-sort-order", "sort-order-id": -1},
+            {"action": "set-location", "location": location},
+            {"action": "set-properties", "updates": {"owner": "upmart"}},
+        ]);
+        let committed = json!({
+            "metadata-location": format!("{location}/metadata/00001-x.metadata.json"),
+            "metadata": staged_metadata(&location),
+        });
+        let create_mock = server
+            .mock("POST", "/v1/namespaces/ns1/tables/test1")
+            .match_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let updates = body["updates"].as_array().unwrap();
+                let snapshot = &updates[10]["snapshot"];
+                body["requirements"] == json!([{"type": "assert-create"}])
+                    && updates.len() == 12
+                    && json!(updates[..10]) == expected_create
+                    && updates[10]["action"] == "add-snapshot"
+                    && snapshot["sequence-number"] == 1
+                    && snapshot.get("parent-snapshot-id").is_none()
+                    && snapshot["summary"]["operation"] == "append"
+                    && updates[11]
+                        == json!({"action": "set-snapshot-ref", "ref-name": "main",
+                            "type": "branch", "snapshot-id": snapshot["snapshot-id"]})
+            })
+            .with_status(200)
+            .with_body(committed.to_string())
+            .create_async()
+            .await;
+
+        let table = catalog.update_table(commit).await.unwrap();
+
+        assert_eq!(table.metadata().uuid().to_string(), STAGED_UUID);
+        assert!(table.metadata_location().is_some());
+        config_mock.assert_async().await;
+        create_mock.assert_async().await;
+        remove_local(&location);
+    }
+
+    #[tokio::test]
+    async fn test_staged_create_refusals_map_like_a_create() {
+        for (status, body, kind) in [
+            (
+                409,
+                json!({"error": {"message": "Requirement failed: table already exists",
+                    "type": "AlreadyExistsException", "code": 409}}),
+                ErrorKind::TableAlreadyExists,
+            ),
+            (
+                404,
+                json!({"error": {"message": "Namespace does not exist: ns1",
+                    "type": "NoSuchNamespaceException", "code": 404}}),
+                ErrorKind::NamespaceNotFound,
+            ),
+        ] {
+            let mut server = Server::new_async().await;
+            create_config_mock(&mut server).await;
+            let (catalog, location, commit) = staged_create_commit(&mut server).await;
+            let message = body["error"]["message"].as_str().unwrap().to_string();
+            server
+                .mock("POST", "/v1/namespaces/ns1/tables/test1")
+                .with_status(status)
+                .with_body(body.to_string())
+                .create_async()
+                .await;
+
+            let err = catalog.update_table(commit).await.unwrap_err();
+
+            assert_eq!(err.kind(), kind);
+            assert!(!err.retryable());
+            assert!(err.to_string().contains(&message), "{err}");
+            remove_local(&location);
+        }
     }
 
     #[tokio::test]

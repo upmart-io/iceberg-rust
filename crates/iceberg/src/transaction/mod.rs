@@ -76,7 +76,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::{MAIN_BRANCH, TableProperties};
+use crate::spec::{MAIN_BRANCH, SortOrder, TableMetadata, TableProperties, UnboundPartitionSpec};
 use crate::table::Table;
 use crate::transaction::action::BoxedTransactionAction;
 pub use crate::transaction::append::FastAppendAction;
@@ -294,6 +294,76 @@ impl Transaction {
             commit.add_requirement(TableRequirement::UuidMatch { uuid });
         }
         Ok(commit)
+    }
+
+    /// Builds the commit that creates a staged table together with the transaction's changes,
+    /// as a REST create transaction sends it.
+    ///
+    /// The base table must be one a catalog staged without creating it, so it has no metadata
+    /// location. The commit asserts only that the table does not exist. Its updates rebuild the
+    /// staged metadata, uuid included, as Java's `RESTSessionCatalog.createChanges`, followed by
+    /// the actions' updates. Send it with [`Catalog::update_table`].
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::PreconditionFailed`] if the base table has a metadata location, and every
+    /// error of [`Transaction::prepare_commit`].
+    pub async fn prepare_create_commit(self) -> Result<TableCommit> {
+        if self.table.metadata_location().is_some() {
+            return Err(Error::new(
+                ErrorKind::PreconditionFailed,
+                "Cannot prepare a create commit for a table that has a metadata location",
+            )
+            .with_context("table", self.table.identifier().to_string()));
+        }
+        let mut updates = Self::create_changes(self.table.metadata());
+        let ident = self.table.identifier().to_owned();
+        updates.extend(self.prepare_commit().await?.take_updates());
+        Ok(TableCommit::builder()
+            .ident(ident)
+            .updates(updates)
+            .requirements(vec![TableRequirement::NotExist])
+            .build())
+    }
+
+    fn create_changes(metadata: &TableMetadata) -> Vec<TableUpdate> {
+        let spec = metadata.default_partition_spec();
+        let spec = if spec.is_unpartitioned() {
+            UnboundPartitionSpec::builder().with_spec_id(0).build()
+        } else {
+            spec.as_ref().clone().into_unbound()
+        };
+        let sort_order = metadata.default_sort_order();
+        let sort_order = if sort_order.is_unsorted() {
+            SortOrder::unsorted_order()
+        } else {
+            sort_order.as_ref().clone()
+        };
+        let mut changes = vec![
+            TableUpdate::AssignUuid {
+                uuid: metadata.uuid(),
+            },
+            TableUpdate::UpgradeFormatVersion {
+                format_version: metadata.format_version(),
+            },
+            TableUpdate::AddSchema {
+                schema: metadata.current_schema().as_ref().clone(),
+            },
+            TableUpdate::SetCurrentSchema { schema_id: -1 },
+            TableUpdate::AddSpec { spec },
+            TableUpdate::SetDefaultSpec { spec_id: -1 },
+            TableUpdate::AddSortOrder { sort_order },
+            TableUpdate::SetDefaultSortOrder { sort_order_id: -1 },
+            TableUpdate::SetLocation {
+                location: metadata.location().to_string(),
+            },
+        ];
+        if !metadata.properties().is_empty() {
+            changes.push(TableUpdate::SetProperties {
+                updates: metadata.properties().clone(),
+            });
+        }
+        changes
     }
 
     async fn build_commit(&self) -> Result<TableCommit> {
@@ -1025,6 +1095,88 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+    }
+
+    fn staged(table: &Table) -> Table {
+        Table::builder()
+            .metadata(table.metadata_ref())
+            .identifier(table.identifier().clone())
+            .file_io(table.file_io().clone())
+            .runtime(test_runtime())
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_prepare_create_commit_rebuilds_the_staged_table_and_asserts_create() {
+        let loaded = make_v2_minimal_table();
+        let metadata = loaded.metadata();
+        let commit = append_transaction(&staged(&loaded), "test/first.parquet")
+            .prepare_create_commit()
+            .await
+            .unwrap();
+
+        assert_eq!(commit.requirements(), [TableRequirement::NotExist]);
+        let updates = commit.updates();
+        assert_eq!(
+            serde_json::to_value(updates)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|u| u["action"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "assign-uuid",
+                "upgrade-format-version",
+                "add-schema",
+                "set-current-schema",
+                "add-spec",
+                "set-default-spec",
+                "add-sort-order",
+                "set-default-sort-order",
+                "set-location",
+                "add-snapshot",
+                "set-snapshot-ref",
+            ]
+        );
+        assert_eq!(updates[0], TableUpdate::AssignUuid {
+            uuid: metadata.uuid()
+        });
+        assert_eq!(updates[4], TableUpdate::AddSpec {
+            spec: metadata
+                .default_partition_spec()
+                .as_ref()
+                .clone()
+                .into_unbound()
+        });
+        assert_eq!(updates[6], TableUpdate::AddSortOrder {
+            sort_order: metadata.default_sort_order().as_ref().clone()
+        });
+        assert_eq!(updates[8], TableUpdate::SetLocation {
+            location: metadata.location().to_string()
+        });
+    }
+
+    #[tokio::test]
+    async fn test_prepare_create_commit_refuses_a_table_with_a_metadata_location() {
+        let loaded = make_v2_minimal_table();
+
+        let err = append_transaction(&loaded, "test/first.parquet")
+            .prepare_create_commit()
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(
+            err.message(),
+            "Cannot prepare a create commit for a table that has a metadata location"
+        );
+        let err = Transaction::new(&staged(&loaded))
+            .prepare_create_commit()
+            .await
+            .unwrap_err();
+        assert_eq!(err.message(), "Cannot prepare a commit without actions");
     }
 
     #[tokio::test]
