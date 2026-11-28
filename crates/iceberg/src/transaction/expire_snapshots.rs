@@ -326,6 +326,16 @@ impl TransactionAction for ExpireSnapshotsAction {
             return Ok(ActionCommit::new(vec![], vec![]));
         }
 
+        // Assert each removed ref at the value it aged out at.
+        let removed_refs: Vec<TableRequirement> = plan
+            .refs_to_remove
+            .iter()
+            .map(|name| TableRequirement::RefSnapshotIdMatch {
+                r#ref: name.clone(),
+                snapshot_id: metadata.refs.get(name).map(|r| r.snapshot_id),
+            })
+            .collect();
+
         // Drop aged-out refs first, then the snapshots no ref retains anymore.
         let mut updates: Vec<TableUpdate> = plan
             .refs_to_remove
@@ -360,7 +370,7 @@ impl TransactionAction for ExpireSnapshotsAction {
 
         // The ref assertion closes the race where a concurrent writer advances `main` between
         // selection and commit, which could orphan a snapshot whose parent we are about to remove.
-        Ok(ActionCommit::new(updates, vec![
+        let mut requirements = vec![
             TableRequirement::UuidMatch {
                 uuid: metadata.uuid(),
             },
@@ -368,7 +378,9 @@ impl TransactionAction for ExpireSnapshotsAction {
                 r#ref: MAIN_BRANCH.to_string(),
                 snapshot_id: metadata.current_snapshot_id(),
             },
-        ]))
+        ];
+        requirements.extend(removed_refs);
+        Ok(ActionCommit::new(updates, requirements))
     }
 }
 
@@ -1203,5 +1215,109 @@ mod tests {
 
         assert_eq!(removed_statistics(&updates), vec![1, 2]);
         assert_eq!(removed_partition_statistics(&updates), vec![1, 2]);
+    }
+}
+
+#[cfg(test)]
+mod ref_removal_tests {
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    use crate::memory::tests::new_memory_catalog;
+    use crate::spec::{DataContentType, DataFileBuilder, DataFileFormat, Literal, Struct};
+    use crate::table::Table;
+    use crate::transaction::tests::make_v3_minimal_table_in_catalog;
+    use crate::transaction::{ApplyTransactionAction, Transaction};
+    use crate::{Catalog, ErrorKind};
+
+    const TAG: &str = "authority";
+
+    /// Stages snapshot `id` off main and points the tag at it.
+    async fn rotate(catalog: &impl Catalog, table: &Table, id: i64) -> Table {
+        let tx = Transaction::new(table);
+        let tx = tx
+            .fast_append()
+            .stage_only()
+            .set_snapshot_id(id)
+            .set_snapshot_properties(HashMap::from([("rotation".into(), "true".into())]))
+            .apply(tx)
+            .unwrap();
+        let tags = tx.manage_snapshots();
+        let tags = if table.metadata().refs.contains_key(TAG) {
+            tags.replace_tag(TAG, id)
+        } else {
+            tags.create_tag(TAG, id).set_max_ref_age_ms(TAG, 1)
+        };
+        tags.apply(tx).unwrap().commit(catalog).await.unwrap()
+    }
+
+    /// A table whose tag has aged out, and an expiry prepared on it that drops the tag.
+    async fn aged_tag_and_expiry(catalog: &impl Catalog) -> (Table, crate::TableCommit) {
+        let table = make_v3_minimal_table_in_catalog(catalog).await;
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/base.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let tx = Transaction::new(&table);
+        let table = tx
+            .fast_append()
+            .add_data_files([file])
+            .apply(tx)
+            .unwrap()
+            .commit(catalog)
+            .await
+            .unwrap();
+        let table = rotate(catalog, &table, 7).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let tx = Transaction::new(&table);
+        let expiry = tx
+            .expire_snapshots()
+            .expire_older_than_ms(0)
+            .apply(tx)
+            .unwrap()
+            .prepare_commit()
+            .await
+            .unwrap();
+        assert!(
+            expiry
+                .requirements()
+                .contains(&crate::TableRequirement::RefSnapshotIdMatch {
+                    r#ref: TAG.to_string(),
+                    snapshot_id: Some(7),
+                })
+        );
+        (table, expiry)
+    }
+
+    #[tokio::test]
+    async fn test_expiry_that_drops_a_ref_is_refused_after_the_ref_moved() {
+        let catalog = new_memory_catalog().await;
+        let (table, expiry) = aged_tag_and_expiry(&catalog).await;
+        rotate(&catalog, &table, 8).await;
+
+        let err = catalog.update_table(expiry).await.unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::CatalogCommitConflicts);
+        let head = catalog.load_table(table.identifier()).await.unwrap();
+        assert_eq!(
+            head.metadata().snapshot_for_ref(TAG).unwrap().snapshot_id(),
+            8
+        );
+    }
+
+    #[tokio::test]
+    async fn test_expiry_that_drops_a_ref_lands_when_the_ref_did_not_move() {
+        let catalog = new_memory_catalog().await;
+        let (_, expiry) = aged_tag_and_expiry(&catalog).await;
+
+        let after = catalog.update_table(expiry).await.unwrap();
+
+        assert!(after.metadata().snapshot_for_ref(TAG).is_none());
     }
 }
