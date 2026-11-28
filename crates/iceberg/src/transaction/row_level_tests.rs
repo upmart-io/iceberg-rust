@@ -143,9 +143,16 @@ async fn key_deletes(table: &Table, keys: &[i64]) -> DataFile {
 
 /// Every row a reader of the head sees, as `(id, note)`, sorted.
 async fn read(table: &Table) -> Vec<(i64, String)> {
-    let batches: Vec<RecordBatch> = table
-        .scan()
-        .select(["id", "note"])
+    read_at(table, None).await
+}
+
+async fn read_at(table: &Table, snapshot_id: Option<i64>) -> Vec<(i64, String)> {
+    let scan = table.scan().select(["id", "note"]);
+    let scan = match snapshot_id {
+        Some(id) => scan.snapshot_id(id),
+        None => scan,
+    };
+    let batches: Vec<RecordBatch> = scan
         .build()
         .unwrap()
         .to_arrow()
@@ -3960,5 +3967,134 @@ async fn test_page_index_selection_after_promoting_an_int_source() {
     assert_eq!(
         filtered_ids(&table, p().is_in([Datum::long(1), Datum::long(7)]), true).await,
         vec![1, 3]
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RowLevel {
+    RowDelta,
+    Overwrite,
+}
+
+/// A replacement of key 1 and a staged snapshot tagged `authority`, in one commit and in the
+/// given order; returns the base, the table after the commit and the staged snapshot id.
+async fn replacement_with_rotation(kind: RowLevel, rotation_first: bool) -> (Table, Table, i64) {
+    let (catalog, table) = new_table().await;
+    let schema = table.metadata().current_schema().clone();
+    let a = data_file(&table, schema.clone(), &[(1, "10")]).await;
+    let b = data_file(&table, schema.clone(), &[(2, "20")]).await;
+    let base = append(&catalog, &table, vec![a.clone(), b]).await;
+    let added = data_file(&base, schema, &[(1, "25")]).await;
+    let deletes = key_deletes(&base, &[1]).await;
+    let staged_id = 7;
+
+    let rotate = |tx: Transaction| {
+        let tx = tx
+            .fast_append()
+            .stage_only()
+            .set_snapshot_id(staged_id)
+            .set_snapshot_properties(HashMap::from([("rotation".into(), "true".into())]))
+            .apply(tx)
+            .unwrap();
+        tx.manage_snapshots()
+            .create_tag("authority", staged_id)
+            .apply(tx)
+            .unwrap()
+    };
+    let replace = |tx: Transaction| match kind {
+        RowLevel::RowDelta => tx
+            .row_delta()
+            .add_delete_files([deletes.clone()])
+            .add_data_files([added.clone()])
+            .apply(tx)
+            .unwrap(),
+        RowLevel::Overwrite => tx
+            .overwrite()
+            .delete_data_files([a.clone()])
+            .add_data_files([added.clone()])
+            .apply(tx)
+            .unwrap(),
+    };
+    let tx = Transaction::new(&base);
+    let tx = if rotation_first {
+        replace(rotate(tx))
+    } else {
+        rotate(replace(tx))
+    };
+    let commit = tx.prepare_commit().await.unwrap();
+
+    assert_eq!(commit.requirements().len(), 3);
+    assert!(
+        commit
+            .requirements()
+            .contains(&crate::TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: base.metadata().current_snapshot_id(),
+            })
+    );
+    assert!(
+        commit
+            .requirements()
+            .contains(&crate::TableRequirement::RefSnapshotIdMatch {
+                r#ref: "authority".to_string(),
+                snapshot_id: None,
+            })
+    );
+    let after = catalog.update_table(commit).await.unwrap();
+    (base, after, staged_id)
+}
+
+#[tokio::test]
+async fn test_row_level_action_and_a_staged_tag_snapshot_in_one_commit_in_either_order() {
+    for kind in [RowLevel::RowDelta, RowLevel::Overwrite] {
+        for rotation_first in [false, true] {
+            let (base, after, staged_id) = replacement_with_rotation(kind, rotation_first).await;
+            let base_id = base.metadata().current_snapshot_id();
+            let head = after.metadata().current_snapshot().unwrap();
+            let staged = after.metadata().snapshot_for_ref("authority").unwrap();
+
+            assert_eq!(staged.snapshot_id(), staged_id);
+            assert_eq!(head.parent_snapshot_id(), base_id);
+            assert_eq!(head.summary().operation, Operation::Overwrite);
+            assert_eq!(read(&after).await, rows(&[(1, "25"), (2, "20")]));
+            let rows_at_tag = read_at(&after, Some(staged_id)).await;
+            if rotation_first {
+                assert_eq!(staged.parent_snapshot_id(), base_id);
+                assert_eq!(head.sequence_number(), staged.sequence_number() + 1);
+                assert_eq!(rows_at_tag, rows(&[(1, "10"), (2, "20")]));
+            } else {
+                assert_eq!(staged.parent_snapshot_id(), Some(head.snapshot_id()));
+                assert_eq!(staged.sequence_number(), head.sequence_number() + 1);
+                assert_eq!(rows_at_tag, rows(&[(1, "25"), (2, "20")]));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_row_level_action_and_an_append_to_main_still_cannot_share_a_transaction() {
+    let (catalog, table) = new_table().await;
+    let schema = table.metadata().current_schema().clone();
+    let a = data_file(&table, schema.clone(), &[(1, "10")]).await;
+    let base = append(&catalog, &table, vec![a.clone()]).await;
+    let added = data_file(&base, schema, &[(1, "25")]).await;
+    let tx = Transaction::new(&base);
+    let tx = tx
+        .overwrite()
+        .delete_data_files([a])
+        .add_data_files([added.clone()])
+        .apply(tx)
+        .unwrap();
+    let other = data_file(&base, base.metadata().current_schema().clone(), &[(
+        3, "30",
+    )])
+    .await;
+    let tx = tx.fast_append().add_data_files([other]).apply(tx).unwrap();
+
+    let err = tx.prepare_commit().await.unwrap_err();
+
+    assert_eq!(
+        err.message(),
+        "An overwrite or row delta cannot share a transaction with another action that moves main"
     );
 }

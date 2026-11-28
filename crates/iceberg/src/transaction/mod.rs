@@ -76,7 +76,7 @@ use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, RetryableWi
 pub use update_schema::AddColumn;
 
 use crate::error::Result;
-use crate::spec::TableProperties;
+use crate::spec::{MAIN_BRANCH, TableProperties};
 use crate::table::Table;
 use crate::transaction::action::BoxedTransactionAction;
 pub use crate::transaction::append::FastAppendAction;
@@ -323,16 +323,21 @@ impl Transaction {
             }
             after_row_level |= action.refuses_rebase();
             has_row_level |= action.refuses_rebase();
-            if updates[updates_before..]
+            // A staged snapshot leaves main, the base of the row-level action, unchanged.
+            let action_updates = &updates[updates_before..];
+            if action_updates
                 .iter()
                 .any(|u| matches!(u, TableUpdate::AddSnapshot { .. }))
+                && action_updates.iter().any(|u| {
+                    matches!(u, TableUpdate::SetSnapshotRef { ref_name, .. } if ref_name == MAIN_BRANCH)
+                })
             {
                 snapshot_actions += 1;
             }
             if has_row_level && snapshot_actions > 1 {
                 return Err(Error::new(
                     ErrorKind::PreconditionFailed,
-                    "An overwrite or row delta cannot share a transaction with another action that adds a snapshot",
+                    "An overwrite or row delta cannot share a transaction with another action that moves main",
                 ));
             }
         }
