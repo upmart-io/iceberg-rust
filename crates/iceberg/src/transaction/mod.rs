@@ -133,9 +133,34 @@ impl Transaction {
         let updated_table = Self::update_table_metadata(table, &updates)?;
 
         existing_updates.extend(updates);
-        existing_requirements.extend(requirements);
+        Self::merge_requirements(existing_requirements, requirements);
 
         Ok(updated_table)
+    }
+
+    // One requirement per value; build_commit then gives it the base's value.
+    fn merge_requirements(
+        existing_requirements: &mut Vec<TableRequirement>,
+        requirements: Vec<TableRequirement>,
+    ) {
+        for requirement in requirements {
+            if !existing_requirements
+                .iter()
+                .any(|existing| Self::asserts_same_value(existing, &requirement))
+            {
+                existing_requirements.push(requirement);
+            }
+        }
+    }
+
+    fn asserts_same_value(left: &TableRequirement, right: &TableRequirement) -> bool {
+        match (left, right) {
+            (
+                TableRequirement::RefSnapshotIdMatch { r#ref: left, .. },
+                TableRequirement::RefSnapshotIdMatch { r#ref: right, .. },
+            ) => left == right,
+            _ => std::mem::discriminant(left) == std::mem::discriminant(right),
+        }
     }
 
     /// Sets table to a new version.
@@ -305,11 +330,55 @@ impl Transaction {
             }
         }
 
+        let requirements = Self::at_base(&self.table, requirements);
         Ok(TableCommit::builder()
             .ident(self.table.identifier().to_owned())
             .updates(updates)
             .requirements(requirements)
             .build())
+    }
+
+    // The catalog checks against the base, so each requirement takes the base's value.
+    fn at_base(base: &Table, requirements: Vec<TableRequirement>) -> Vec<TableRequirement> {
+        let base = base.metadata();
+        requirements
+            .into_iter()
+            .map(|requirement| match requirement {
+                TableRequirement::NotExist => TableRequirement::NotExist,
+                TableRequirement::UuidMatch { .. } => {
+                    TableRequirement::UuidMatch { uuid: base.uuid() }
+                }
+                TableRequirement::RefSnapshotIdMatch { r#ref, .. } => {
+                    let snapshot_id = base.snapshot_for_ref(&r#ref).map(|s| s.snapshot_id());
+                    TableRequirement::RefSnapshotIdMatch { r#ref, snapshot_id }
+                }
+                TableRequirement::LastAssignedFieldIdMatch { .. } => {
+                    TableRequirement::LastAssignedFieldIdMatch {
+                        last_assigned_field_id: base.last_column_id(),
+                    }
+                }
+                TableRequirement::CurrentSchemaIdMatch { .. } => {
+                    TableRequirement::CurrentSchemaIdMatch {
+                        current_schema_id: base.current_schema_id(),
+                    }
+                }
+                TableRequirement::LastAssignedPartitionIdMatch { .. } => {
+                    TableRequirement::LastAssignedPartitionIdMatch {
+                        last_assigned_partition_id: base.last_partition_id(),
+                    }
+                }
+                TableRequirement::DefaultSpecIdMatch { .. } => {
+                    TableRequirement::DefaultSpecIdMatch {
+                        default_spec_id: base.default_partition_spec_id(),
+                    }
+                }
+                TableRequirement::DefaultSortOrderIdMatch { .. } => {
+                    TableRequirement::DefaultSortOrderIdMatch {
+                        default_sort_order_id: base.default_sort_order_id(),
+                    }
+                }
+            })
+            .collect()
     }
 
     fn build_backoff(props: TableProperties<'_>) -> Result<ExponentialBackoff> {
@@ -365,7 +434,9 @@ mod tests {
     use crate::table::Table;
     use crate::test_utils::{make_encrypted_table, test_runtime};
     use crate::transaction::{ApplyTransactionAction, Transaction};
-    use crate::{Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement};
+    use crate::{
+        Catalog, Error, ErrorKind, TableCreation, TableIdent, TableRequirement, TableUpdate,
+    };
 
     pub fn make_v1_table() -> Table {
         let file = File::open(format!(
@@ -741,6 +812,148 @@ mod tests {
         prepared.add_requirement(added.clone());
         assert_eq!(prepared.requirements().last(), Some(&added));
         assert_eq!(prepared.requirements().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_two_fast_appends_assert_main_once_at_its_base_value() {
+        let catalog = new_memory_catalog().await;
+        let empty = make_v3_minimal_table_in_catalog(&catalog).await;
+        let base = append_transaction(&empty, "test/base.parquet")
+            .commit(&catalog)
+            .await
+            .unwrap();
+        let base_id = base.metadata().current_snapshot_id();
+        let tx = append_transaction(&base, "test/1.parquet");
+        let file = DataFileBuilder::default()
+            .content(DataContentType::Data)
+            .file_path("test/2.parquet".to_string())
+            .file_format(DataFileFormat::Parquet)
+            .file_size_in_bytes(100)
+            .record_count(1)
+            .partition_spec_id(0)
+            .partition(Struct::from_iter([Some(Literal::long(300))]))
+            .build()
+            .unwrap();
+        let tx = tx.fast_append().add_data_files([file]).apply(tx).unwrap();
+
+        let prepared = tx.prepare_commit().await.unwrap();
+
+        assert_eq!(prepared.requirements(), [
+            TableRequirement::UuidMatch {
+                uuid: base.metadata().uuid()
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: base_id
+            },
+        ]);
+        let table = catalog.update_table(prepared).await.unwrap();
+        let head = table.metadata().current_snapshot().unwrap();
+        let parent = table
+            .metadata()
+            .snapshot_by_id(head.parent_snapshot_id().unwrap())
+            .unwrap();
+        assert_eq!(parent.parent_snapshot_id(), base_id);
+    }
+
+    /// Moves main to `snapshot_id` and asserts nothing, as a rollback that pins no base would.
+    struct MoveMainUnasserted(i64);
+
+    #[async_trait::async_trait]
+    impl crate::transaction::TransactionAction for MoveMainUnasserted {
+        async fn commit(
+            self: Arc<Self>,
+            _table: &Table,
+        ) -> crate::Result<crate::transaction::ActionCommit> {
+            Ok(crate::transaction::ActionCommit::new(
+                vec![TableUpdate::SetSnapshotRef {
+                    ref_name: MAIN_BRANCH.to_string(),
+                    reference: crate::spec::SnapshotReference::new(
+                        self.0,
+                        crate::spec::SnapshotRetention::branch(None, None, None),
+                    ),
+                }],
+                vec![],
+            ))
+        }
+
+        fn has_fixed_commit_uuid(&self) -> bool {
+            false
+        }
+
+        fn refuses_rebase(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn test_a_requirement_first_emitted_after_a_change_takes_the_base_value() {
+        let table = make_v2_table();
+        let base_main = table.metadata().current_snapshot_id();
+        let older = 3051729675574597004;
+        let tx = Transaction::new(&table);
+        let tx = MoveMainUnasserted(older).apply(tx).unwrap();
+        let tx = tx
+            .expire_snapshots()
+            .expire_snapshot_ids(base_main)
+            .expire_older_than_ms(0)
+            .apply(tx)
+            .unwrap();
+
+        let commit = tx.prepare_commit().await.unwrap();
+
+        assert_eq!(commit.requirements(), [
+            TableRequirement::UuidMatch {
+                uuid: table.metadata().uuid()
+            },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.to_string(),
+                snapshot_id: base_main
+            },
+        ]);
+        assert_ne!(base_main, Some(older));
+    }
+
+    #[test]
+    fn test_merge_requirements_keeps_the_first_requirement_on_each_value() {
+        let main = |snapshot_id| TableRequirement::RefSnapshotIdMatch {
+            r#ref: "main".to_string(),
+            snapshot_id,
+        };
+        let branch = TableRequirement::RefSnapshotIdMatch {
+            r#ref: "branch".to_string(),
+            snapshot_id: Some(2),
+        };
+        let mut requirements = vec![main(None), TableRequirement::CurrentSchemaIdMatch {
+            current_schema_id: 0,
+        }];
+
+        Transaction::merge_requirements(&mut requirements, vec![
+            main(Some(1)),
+            branch.clone(),
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 1,
+            },
+            TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: 3,
+            },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: 4,
+            },
+        ]);
+
+        assert_eq!(requirements, vec![
+            main(None),
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 0
+            },
+            branch,
+            TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 },
+            TableRequirement::LastAssignedFieldIdMatch {
+                last_assigned_field_id: 3
+            },
+        ]);
     }
 
     #[tokio::test]
